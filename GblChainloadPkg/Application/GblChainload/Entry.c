@@ -21,6 +21,7 @@
 #include <Library/LogFsLib.h>
 #include <Library/Recovery.h>
 #include <Library/ShutdownServices.h>
+#include <Library/KeyPad.h>
 
 EFI_STATUS FastbootInitialize (VOID);
 EFI_STATUS EFIAPI BootFlowChainLoad (VOID);
@@ -54,60 +55,92 @@ EFI_STATUS EFIAPI BootFlowChainLoad (VOID);
 typedef enum { GblKeyNone, GblKeyVolDown, GblKeyVolUp } GBL_KEY_ACTION;
 
 STATIC GBL_KEY_ACTION
+PollBootKey (VOID)
+{
+  UINT32         ScanCode = SCAN_NULL;
+  EFI_INPUT_KEY  Key;
+  EFI_STATUS     Status;
+
+  /* Prefer SimpleTextInputEx (GetKeyPress) first to catch keys already held
+     during power-on on Qualcomm KeypadDxe, then drain ConIn->ReadKeyStroke. */
+  Status = GetKeyPress (&ScanCode);
+  if (!EFI_ERROR (Status)) {
+    if (ScanCode == SCAN_UP) {
+      return GblKeyVolUp;
+    }
+    if (ScanCode == SCAN_DOWN) {
+      return GblKeyVolDown;
+    }
+  }
+
+  if (gST != NULL && gST->ConIn != NULL) {
+    Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
+    if (!EFI_ERROR (Status)) {
+      if (Key.ScanCode == SCAN_UP) {
+        return GblKeyVolUp;
+      }
+      if (Key.ScanCode == SCAN_DOWN) {
+        return GblKeyVolDown;
+      }
+    }
+  }
+
+  return GblKeyNone;
+}
+
+STATIC GBL_KEY_ACTION
 WaitForBootInterrupt (
   IN UINT32 TimeoutMs
   )
 {
-  EFI_STATUS     Status;
-  EFI_EVENT      TimerEvent;
-  EFI_EVENT      WaitList[2];
-  UINTN          EventIndex;
-  EFI_INPUT_KEY  Key;
-  GBL_KEY_ACTION KeyDetected = GblKeyNone;
+  EFI_STATUS      Status;
+  EFI_EVENT       PollTimer = NULL;
+  EFI_EVENT       WaitList[2];
+  UINTN           WaitCount = 0;
+  UINTN           EventIndex;
+  UINT32          ElapsedMs = 0;
+  GBL_KEY_ACTION  KeyDetected;
+  CONST UINT32    PollIntervalMs = 50;
 
-  if (gST == NULL || gST->ConIn == NULL) {
-    return GblKeyNone;
+  /* Immediate poll catches VolUp/VolDown held from power-on in 0 ms. */
+  KeyDetected = PollBootKey ();
+  if (KeyDetected != GblKeyNone || TimeoutMs == 0) {
+    return KeyDetected;
   }
 
-  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL,
-                             &TimerEvent);
+  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &PollTimer);
   if (EFI_ERROR (Status)) {
-    return GblKeyNone;
+    return PollBootKey ();
   }
 
-  Status = gBS->SetTimer (TimerEvent, TimerRelative,
-                          (UINT64)TimeoutMs * 10000);
+  Status = gBS->SetTimer (PollTimer, TimerPeriodic,
+                          (UINT64)PollIntervalMs * 10000);
   if (EFI_ERROR (Status)) {
-    gBS->CloseEvent (TimerEvent);
-    return GblKeyNone;
+    gBS->CloseEvent (PollTimer);
+    return PollBootKey ();
   }
 
-  WaitList[0] = gST->ConIn->WaitForKey;
-  WaitList[1] = TimerEvent;
+  if (gST != NULL && gST->ConIn != NULL && gST->ConIn->WaitForKey != NULL) {
+    WaitList[WaitCount++] = gST->ConIn->WaitForKey;
+  }
+  WaitList[WaitCount++] = PollTimer;
 
-  while (TRUE) {
-    Status = gBS->WaitForEvent (2, WaitList, &EventIndex);
+  while (ElapsedMs < TimeoutMs) {
+    Status = gBS->WaitForEvent (WaitCount, WaitList, &EventIndex);
     if (EFI_ERROR (Status)) {
       break;
     }
-    if (EventIndex == 0) {
-      Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
-      if (!EFI_ERROR (Status)) {
-        if (Key.ScanCode == SCAN_DOWN) {
-          KeyDetected = GblKeyVolDown;
-          break;
-        }
-        if (Key.ScanCode == SCAN_UP) {
-          KeyDetected = GblKeyVolUp;
-          break;
-        }
-      }
-    } else {
+    KeyDetected = PollBootKey ();
+    if (KeyDetected != GblKeyNone) {
       break;
+    }
+    if (WaitList[EventIndex] == PollTimer) {
+      ElapsedMs += PollIntervalMs;
     }
   }
 
-  gBS->CloseEvent (TimerEvent);
+  gBS->SetTimer (PollTimer, TimerCancel, 0);
+  gBS->CloseEvent (PollTimer);
   return KeyDetected;
 }
 
@@ -178,13 +211,13 @@ GblChainloadEntry (
   CommonEarlyInit (ImageHandle);
 
 #if (GBL_AUTO == 0)
-  SCR_PRINT (L"Hold VolUp within %us to enter FastbootLib; "
+  SCR_PRINT (L"Hold VolUp/VolDown within %ums to enter FastbootLib; "
              L"timeout chain-loads silently.\n",
-             KEY_WINDOW_MS / 1000);
+             KEY_WINDOW_MS);
 #else
-  SCR_PRINT (L"Hold VolUp within %us to chain-load patched ABL immediately; "
-             L"timeout enters FastbootLib (await `oem escape`).\n",
-             KEY_WINDOW_MS / 1000);
+  SCR_PRINT (L"Hold VolUp within %ums to chain-load patched ABL immediately; "
+             L"VolDown or timeout enters FastbootLib (await `oem escape`).\n",
+             KEY_WINDOW_MS);
 #endif
 
   Key = WaitForBootInterrupt (KEY_WINDOW_MS);
@@ -192,11 +225,12 @@ GblChainloadEntry (
 #if (GBL_AUTO == 0)
   /*
    * Production default: timeout chain-loads silently.
-   * VolUp inverts (enter fastboot for host-driven control).
-   * VolDown is a placeholder — same default path.
+   * VolUp or VolDown enters FastbootLib (VolDown is safe-mode escape).
    */
-  if (Key == GblKeyVolUp) {
-    SCR_PRINT (L"VolUp escape: entering FastbootLib\n");
+  if (Key == GblKeyVolUp || Key == GblKeyVolDown) {
+    SCR_PRINT ((Key == GblKeyVolDown)
+                 ? L"VolDown safe-mode escape: entering FastbootLib\n"
+                 : L"VolUp escape: entering FastbootLib\n");
     EnterFastboot ();
   } else {
     TryChainLoad ();
@@ -208,13 +242,15 @@ GblChainloadEntry (
   }
 #else
   /*
-   * Host-gated (GBL_AUTO=1): timeout enters fastboot, awaiting `oem escape`.
+   * Host-gated (GBL_AUTO=1): timeout or VolDown enters fastboot, awaiting `oem escape`.
    * VolUp forces immediate chain-load without waiting for host.
    */
   if (Key == GblKeyVolUp) {
     SCR_PRINT (L"VolUp escape: chain-loading patched ABL\n");
     TryChainLoad ();
     /* If chainload returns, fall through to fastboot. */
+  } else if (Key == GblKeyVolDown) {
+    SCR_PRINT (L"VolDown escape: entering FastbootLib\n");
   }
   EnterFastboot ();
 #endif
