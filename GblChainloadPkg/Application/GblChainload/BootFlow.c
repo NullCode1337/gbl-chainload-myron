@@ -176,6 +176,7 @@ RunDynamicPatchOnSlotAbl (
 
   {
     PATCH_OUTCOME DiceOutcome = DynamicPatch_ApplyDiceMode ((UINT8 *)*Pe, *PeSize);
+    (VOID)DiceOutcome;
     GBL_INFO ("BootFlow: Tier 2 dice_mode -> %d\n", (int)DiceOutcome);
   }
 
