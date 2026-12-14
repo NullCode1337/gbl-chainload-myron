@@ -34,20 +34,24 @@ fn both_bcc_paths_become_normal_and_reapply_is_stable() {
 #[test]
 fn swapped_register_variant_becomes_normal_and_reapply_is_stable() {
     let mut pe = STOCK.to_vec();
-    let replace_unique_word = |buf: &mut [u8], old: u32, new: u32| {
+    let find_word_in = |buf: &[u8], start: usize, end: usize, target: u32| -> usize {
         let mut hits = Vec::new();
-        for off in (0..buf.len().saturating_sub(3)).step_by(4) {
-            if u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) == old {
+        for off in (start..end.saturating_sub(3)).step_by(4) {
+            if u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) == target {
                 hits.push(off);
             }
         }
-        assert_eq!(hits.len(), 1, "expected unique word {old:#010x}, found {}", hits.len());
-        let off = hits[0];
-        buf[off..off + 4].copy_from_slice(&new.to_le_bytes());
+        assert_eq!(hits.len(), 1, "expected unique word {target:#010x} in {start:#x}..{end:#x}, found {}", hits.len());
+        hits[0]
     };
-    replace_unique_word(&mut pe, 0x1a8a_0548, 0x1a8b_0569); // cinc w8, w10, ne -> cinc w9, w11, ne
-    replace_unique_word(&mut pe, 0x5280_0069, 0x5280_0068); // mov w9, #3 -> mov w8, #3
-    replace_unique_word(&mut pe, 0x1a89_0108, 0x1a88_0128); // csel w8, w8, w9, eq -> csel w8, w9, w8, eq
+    let csel_off = find_word_in(&pe, 0, pe.len(), 0x1a89_0108);
+    let win_start = csel_off.saturating_sub(0x30);
+    let cinc_off = find_word_in(&pe, win_start, csel_off, 0x1a8a_0548);
+    let mov3_off = find_word_in(&pe, win_start, csel_off, 0x5280_0069);
+
+    pe[cinc_off..cinc_off + 4].copy_from_slice(&0x1a8b_0569u32.to_le_bytes()); // cinc w9, w11, ne
+    pe[mov3_off..mov3_off + 4].copy_from_slice(&0x5280_0068u32.to_le_bytes()); // mov w8, #3
+    pe[csel_off..csel_off + 4].copy_from_slice(&0x1a88_0128u32.to_le_bytes()); // csel w8, w9, w8, eq
 
     let before_variant_b = pe.clone();
     assert_eq!(dice_mode::apply(&mut pe), PatchOutcome::Ok);

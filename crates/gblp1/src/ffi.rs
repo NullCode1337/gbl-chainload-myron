@@ -539,7 +539,12 @@ mod tests {
     fn scan_all_extracts_all_entries_and_handles_tier2_mode2_without_cached_abl() {
         use crate::{pack, PackInputs};
         let fake_pe = b"MZ\x00\x00test-abl";
-        let fake_prof = [0x55u8; 120];
+        let mut fake_prof = [0x55u8; 120];
+        fake_prof[0..4].copy_from_slice(b"GM2P");
+        fake_prof[4..6].copy_from_slice(&1u16.to_le_bytes());
+        fake_prof[6..8].copy_from_slice(&0u16.to_le_bytes());
+        fake_prof[8..12].copy_from_slice(&0u32.to_le_bytes());
+        fake_prof[12..16].copy_from_slice(&0u32.to_le_bytes());
         let full = pack(&PackInputs {
             cached_abl: Some(fake_pe),
             source: Some(b"SRC"),
@@ -576,9 +581,10 @@ mod tests {
             timestamp_iso8601: None,
         })
         .unwrap();
-        let st2 = unsafe { gbl_payload_scan_all(tier2.as_ptr(), tier2.len(), out.as_mut_ptr()) };
+        let mut out2 = MaybeUninit::<GblPayloadScanResult>::uninit();
+        let st2 = unsafe { gbl_payload_scan_all(tier2.as_ptr(), tier2.len(), out2.as_mut_ptr()) };
         assert_eq!(st2, GblPayloadStatus::Ok);
-        let res2 = unsafe { out.assume_init() };
+        let res2 = unsafe { out2.assume_init() };
         assert_eq!(res2.has_cached_abl, 0);
         assert_eq!(res2.has_mode2_profile, 1);
         assert_eq!(res2.has_manifest, 1);
