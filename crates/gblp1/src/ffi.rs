@@ -94,6 +94,20 @@ pub struct GblManifestWire {
     pub cap_bits: u16,
 }
 
+/// Mirror of `struct gbl_payload_scan_result`.
+#[repr(C)]
+pub struct GblPayloadScanResult {
+    pub cached_abl: *const u8,
+    pub cached_abl_size: usize,
+    pub mode2_profile: *const u8,
+    pub mode2_profile_size: usize,
+    pub manifest: GblManifestWire,
+    pub has_cached_abl: c_int,
+    pub has_mode2_profile: c_int,
+    pub has_manifest: c_int,
+    pub manifest_status: GblPayloadStatus,
+}
+
 // --- Payload-parser FFI ----------------------------------------------
 
 unsafe fn slice_or_empty<'a>(bytes: *const u8, size: usize) -> &'a [u8] {
@@ -121,6 +135,80 @@ pub unsafe extern "C" fn gbl_payload_validate_header(
         Ok(()) => GblPayloadStatus::Ok,
         Err(e) => e.into(),
     }
+}
+
+/// C ABI: scan `bytes[0..size)` once for the first fully-valid GBLP1 container
+/// and extract cached_abl, mode2_profile, and manifest in a single pass.
+///
+/// # Safety
+/// `bytes` must be NULL or point to `size` readable bytes. `out` must be non-NULL.
+#[no_mangle]
+pub unsafe extern "C" fn gbl_payload_scan_all(
+    bytes: *const u8,
+    size: usize,
+    out: *mut GblPayloadScanResult,
+) -> GblPayloadStatus {
+    if out.is_null() {
+        return GblPayloadStatus::TooSmall;
+    }
+    ptr::write(
+        out,
+        GblPayloadScanResult {
+            cached_abl: ptr::null(),
+            cached_abl_size: 0,
+            mode2_profile: ptr::null(),
+            mode2_profile_size: 0,
+            manifest: GblManifestWire { cap_bits: 0 },
+            has_cached_abl: 0,
+            has_mode2_profile: 0,
+            has_manifest: 0,
+            manifest_status: GblPayloadStatus::Ok,
+        },
+    );
+
+    let buf = slice_or_empty(bytes, size);
+    let mut last = GblPayloadStatus::BadMagic;
+    let magic = &crate::GBLP1_MAGIC[..];
+    let mut i = 0;
+    while i + crate::GBLP1_MAGIC_SIZE <= buf.len() {
+        if buf[i] == b'G' && buf[i..i + crate::GBLP1_MAGIC_SIZE] == *magic {
+            match parse(&buf[i..]) {
+                Ok(container) => {
+                    if let Some(pe) = container.find_cached_abl() {
+                        (*out).cached_abl = pe.as_ptr();
+                        (*out).cached_abl_size = pe.len();
+                        (*out).has_cached_abl = 1;
+                    }
+                    if let Some(prof) = container.find_mode2_profile() {
+                        (*out).mode2_profile = prof.as_ptr();
+                        (*out).mode2_profile_size = prof.len();
+                        (*out).has_mode2_profile = 1;
+                    }
+                    match container.find_manifest() {
+                        Ok(Some(m)) => {
+                            (*out).manifest.cap_bits = m.cap_bits;
+                            (*out).has_manifest = 1;
+                            (*out).manifest_status = GblPayloadStatus::Ok;
+                        }
+                        Ok(None) => {
+                            (*out).has_manifest = 0;
+                            (*out).manifest_status = GblPayloadStatus::Ok;
+                        }
+                        Err(e) => {
+                            (*out).has_manifest = 0;
+                            (*out).manifest_status = e.into();
+                        }
+                    }
+                    return GblPayloadStatus::Ok;
+                }
+                Err(e) => {
+                    last = e.into();
+                }
+            }
+        }
+        i += 1;
+    }
+    last
 }
 
 /// C ABI: parse + find the unique cached_abl entry.
@@ -268,6 +356,80 @@ pub unsafe extern "C" fn gbl_payload_find_manifest(
         }
         Err(e) => e.into(),
     }
+}
+
+/// C ABI: scan `bytes[0..size)` once for the first fully-valid GBLP1 container
+/// and extract cached_abl, mode2_profile, and manifest in a single pass.
+///
+/// # Safety
+/// `bytes` must be NULL or point to `size` readable bytes. `out` must be non-NULL.
+#[no_mangle]
+pub unsafe extern "C" fn gbl_payload_scan_all(
+    bytes: *const u8,
+    size: usize,
+    out: *mut GblPayloadScanResult,
+) -> GblPayloadStatus {
+    if out.is_null() {
+        return GblPayloadStatus::TooSmall;
+    }
+    ptr::write(
+        out,
+        GblPayloadScanResult {
+            cached_abl: ptr::null(),
+            cached_abl_size: 0,
+            mode2_profile: ptr::null(),
+            mode2_profile_size: 0,
+            manifest: GblManifestWire { cap_bits: 0 },
+            has_cached_abl: 0,
+            has_mode2_profile: 0,
+            has_manifest: 0,
+            manifest_status: GblPayloadStatus::Ok,
+        },
+    );
+
+    let buf = slice_or_empty(bytes, size);
+    let mut last = GblPayloadStatus::BadMagic;
+    let magic = &crate::GBLP1_MAGIC[..];
+    let mut i = 0;
+    while i + crate::GBLP1_MAGIC_SIZE <= buf.len() {
+        if buf[i] == b'G' && buf[i..i + crate::GBLP1_MAGIC_SIZE] == *magic {
+            match parse(&buf[i..]) {
+                Ok(container) => {
+                    if let Some(pe) = container.find_cached_abl() {
+                        (*out).cached_abl = pe.as_ptr();
+                        (*out).cached_abl_size = pe.len();
+                        (*out).has_cached_abl = 1;
+                    }
+                    if let Some(prof) = container.find_mode2_profile() {
+                        (*out).mode2_profile = prof.as_ptr();
+                        (*out).mode2_profile_size = prof.len();
+                        (*out).has_mode2_profile = 1;
+                    }
+                    match container.find_manifest() {
+                        Ok(Some(m)) => {
+                            (*out).manifest.cap_bits = m.cap_bits;
+                            (*out).has_manifest = 1;
+                            (*out).manifest_status = GblPayloadStatus::Ok;
+                        }
+                        Ok(None) => {
+                            (*out).has_manifest = 0;
+                            (*out).manifest_status = GblPayloadStatus::Ok;
+                        }
+                        Err(e) => {
+                            (*out).has_manifest = 0;
+                            (*out).manifest_status = e.into();
+                        }
+                    }
+                    return GblPayloadStatus::Ok;
+                }
+                Err(e) => {
+                    last = e.into();
+                }
+            }
+        }
+        i += 1;
+    }
+    last
 }
 
 // --- SHA-256 FFI ------------------------------------------------------
@@ -445,5 +607,55 @@ mod tests {
         assert_eq!(GblPayloadStatus::BadManifestSchema as i32, 20);
         assert_eq!(GblPayloadStatus::BadManifestReserved as i32, 21);
         assert_eq!(GblPayloadStatus::BadManifestSize as i32, 22);
+    }
+
+    #[test]
+    fn scan_all_extracts_all_entries_and_handles_tier2_mode2_without_cached_abl() {
+        use crate::{pack, PackInputs};
+        let fake_pe = b"MZ\x00\x00test-abl";
+        let fake_prof = [0x55u8; 120];
+        let full = pack(&PackInputs {
+            cached_abl: Some(fake_pe),
+            source: Some(b"SRC"),
+            extracted: Some(b"EXT"),
+            mode2_profile: Some(&fake_prof),
+            manifest_cap_bits: Some(0x0002),
+            packer_version: Some("gbl-pack test"),
+            timestamp_iso8601: Some("2026-01-01T00:00:00Z"),
+        })
+        .unwrap();
+
+        let mut buf = b"stray GBLP1\0\0\0 prefix ".to_vec();
+        buf.extend_from_slice(&full);
+        let mut out = MaybeUninit::<GblPayloadScanResult>::uninit();
+        let st = unsafe { gbl_payload_scan_all(buf.as_ptr(), buf.len(), out.as_mut_ptr()) };
+        assert_eq!(st, GblPayloadStatus::Ok);
+        let res = unsafe { out.assume_init() };
+        assert_eq!(res.has_cached_abl, 1);
+        assert_eq!(res.cached_abl_size, fake_pe.len());
+        assert_eq!(res.has_mode2_profile, 1);
+        assert_eq!(res.mode2_profile_size, 120);
+        assert_eq!(res.has_manifest, 1);
+        assert_eq!(res.manifest_status, GblPayloadStatus::Ok);
+        assert_eq!(res.manifest.cap_bits, 0x0002);
+
+        // Tier 2 + Mode 2 (no cached_abl): must still succeed.
+        let tier2 = pack(&PackInputs {
+            cached_abl: None,
+            source: None,
+            extracted: None,
+            mode2_profile: Some(&fake_prof),
+            manifest_cap_bits: Some(0x0002),
+            packer_version: None,
+            timestamp_iso8601: None,
+        })
+        .unwrap();
+        let st2 = unsafe { gbl_payload_scan_all(tier2.as_ptr(), tier2.len(), out.as_mut_ptr()) };
+        assert_eq!(st2, GblPayloadStatus::Ok);
+        let res2 = unsafe { out.assume_init() };
+        assert_eq!(res2.has_cached_abl, 0);
+        assert_eq!(res2.has_mode2_profile, 1);
+        assert_eq!(res2.has_manifest, 1);
+        assert_eq!(res2.manifest.cap_bits, 0x0002);
     }
 }

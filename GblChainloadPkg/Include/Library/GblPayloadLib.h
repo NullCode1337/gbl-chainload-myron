@@ -48,4 +48,9 @@ EFI_STATUS EFIAPI
 GblPayload_LoadManifest (IN  EFI_HANDLE          ImageHandle,
                          OUT struct GblManifest *Manifest);
 
+/* Release the cached raw EFISP/overlay buffer allocated by single-pass
+   overlay loading. Safe to call multiple times or if nothing was cached. */
+VOID EFIAPI
+GblPayload_ReleaseCache (VOID);
+
 #endif

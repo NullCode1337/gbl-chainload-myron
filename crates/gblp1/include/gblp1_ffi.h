@@ -185,6 +185,27 @@ enum gbl_payload_status
 gbl_payload_find_manifest(const uint8_t *bytes, size_t size,
                           struct gbl_manifest *out, int *out_present);
 
+/* Single-pass scan result for firmware overlay loading. */
+struct gbl_payload_scan_result {
+    const uint8_t           *cached_abl;
+    size_t                   cached_abl_size;
+    const uint8_t           *mode2_profile;
+    size_t                   mode2_profile_size;
+    struct gbl_manifest      manifest;
+    int                      has_cached_abl;
+    int                      has_mode2_profile;
+    int                      has_manifest;
+    enum gbl_payload_status  manifest_status;
+};
+
+/* Scan bytes[0..size) once for the first valid GBLP1 container and
+ * populate cached_abl, mode2_profile, and manifest in a single parse
+ * (1x SHA-256). Succeeds even when cached_abl is absent (Tier 2 + Mode 2
+ * manifest/profile-only containers). */
+enum gbl_payload_status
+gbl_payload_scan_all(const uint8_t *bytes, size_t size,
+                     struct gbl_payload_scan_result *out);
+
 /* ---- SHA-256 ----------------------------------------------------------
  *
  * The streaming context is opaque. Callers allocate it on the stack

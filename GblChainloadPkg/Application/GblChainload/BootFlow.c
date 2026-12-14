@@ -238,6 +238,7 @@ BootFlowChainLoad (VOID)
     if (EFI_ERROR (Status)) {
       GBL_INFO ("BootFlow: Tier 2 failed (%r), falling through to fastboot\n",
                 Status);
+      GblPayload_ReleaseCache ();
       /* Tier 3: return — Entry.c → EnterFastboot. */
       return Status;
     }
@@ -264,6 +265,7 @@ BootFlowChainLoad (VOID)
               (UINT32)gManifest.WantProfileSpoof);
     if (gManifest.WantFakelockHook && gManifest.WantProfileSpoof) {
       Print (L"BootFlow: FATAL — conflicting manifest (fakelock + profile_spoof)\n");
+      GblPayload_ReleaseCache ();
       FreePool (Pe);
       Pe = NULL;
       return EFI_INVALID_PARAMETER;
@@ -295,6 +297,10 @@ BootFlowChainLoad (VOID)
           : "MODE-2 PROFILE INVALID - booting honest, attestation will fail");
     }
   }
+
+  /* All overlay entries (cached ABL, manifest, mode-2 profile) have been
+     consumed; free the raw EFISP BlockIO buffer before hook install / LoadImage. */
+  GblPayload_ReleaseCache ();
 
   /* Install protocol hooks (universal baseline + mode-N overlay).
      Mode-0 installs the universal observation/preservation hooks but no

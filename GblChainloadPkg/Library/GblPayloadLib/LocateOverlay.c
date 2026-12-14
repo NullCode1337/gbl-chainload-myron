@@ -16,8 +16,16 @@ EFI_GUID gGblStagedBufferGuid = GBL_STAGED_BUFFER_GUID;
 EFI_STATUS ReadEfispRawBytes(VOID **OutBytes, UINTN *OutSize); /* in EfispBlockIo.c — lands in T2.5 */
 
 EFI_STATUS
-LocateOverlayBytes (OUT VOID **Bytes, OUT UINTN *Size)
+LocateOverlayBytesEx (
+  OUT VOID     **Bytes,
+  OUT UINTN     *Size,
+  OUT BOOLEAN   *Owned
+  )
 {
+  if (Owned != NULL) {
+    *Owned = FALSE;
+  }
+
   for (UINTN I = 0; I < gST->NumberOfTableEntries; I++) {
     if (CompareGuid(&gST->ConfigurationTable[I].VendorGuid,
                     &gGblStagedBufferGuid)) {
@@ -32,5 +40,16 @@ LocateOverlayBytes (OUT VOID **Bytes, OUT UINTN *Size)
     }
   }
   GBL_INFO("gbl-payload: source=efisp-blockio (no staged-buffer table)\n");
-  return ReadEfispRawBytes(Bytes, Size);
+  EFI_STATUS Status = ReadEfispRawBytes(Bytes, Size);
+  if (!EFI_ERROR (Status) && Owned != NULL) {
+    *Owned = TRUE;
+  }
+  return Status;
+}
+
+EFI_STATUS
+LocateOverlayBytes (OUT VOID **Bytes, OUT UINTN *Size)
+{
+  BOOLEAN Owned = FALSE;
+  return LocateOverlayBytesEx (Bytes, Size, &Owned);
 }
