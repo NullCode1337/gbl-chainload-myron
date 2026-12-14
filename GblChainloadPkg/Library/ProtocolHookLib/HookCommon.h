@@ -32,6 +32,7 @@ VOID UninstallScmHook (VOID);
 VOID UninstallVerifiedBootHook (VOID);
 VOID UninstallSpssHook (VOID);
 VOID UninstallBlockIoHook (VOID);
+VOID UninstallEbsHook (VOID);
 
 /* ------------------------------------------------------------------
  * Reentry guard

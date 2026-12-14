@@ -65,3 +65,99 @@ int gbl_profile_rewrite_spss(uint8_t *info, uint32_t info_len,
     rewrite_set_vbh(info + 108, p);        /* Vbh             @108(36) */
     return 1;
 }
+
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t bc_checksum32(const uint8_t *p, uint32_t n) {
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        sum += (uint32_t)p[i];
+    }
+    return sum;
+}
+
+static int is_hex_byte(uint8_t c) {
+    return (c >= '0' && c <= '9') ||
+           (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+}
+
+static int is_bootconfig_delim(uint8_t c) {
+    return c == '\n' || c == ' ' || c == '"' || c == ',' || c == ';' || c == '\0';
+}
+
+static int match_bytes(const uint8_t *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != (uint8_t)b[i]) return 0;
+    }
+    return 1;
+}
+
+int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
+                                   const struct gbl_mode2_profile *p) {
+    static const char key[] = "androidboot.vbmeta.digest=";
+    static const char hex[] = "0123456789abcdef";
+    const size_t key_len = sizeof(key) - 1u;
+
+    if (buf == NULL || p == NULL || len < GBL_BOOTCONFIG_TRAILER_LEN + 32u) {
+        return 0;
+    }
+
+    for (size_t magic_off = len - GBL_BOOTCONFIG_MAGIC_LEN; ; magic_off--) {
+        if (buf[magic_off] == '#' &&
+            match_bytes(buf + magic_off, GBL_BOOTCONFIG_MAGIC, GBL_BOOTCONFIG_MAGIC_LEN)) {
+            size_t trailer_off = magic_off - 8u;
+            uint32_t bc_size = rd32(buf + trailer_off);
+            uint32_t bc_sum  = rd32(buf + trailer_off + 4u);
+
+            if (bc_size >= 32u && bc_size <= 65536u && (bc_size & 3u) == 0u &&
+                trailer_off >= (size_t)bc_size) {
+                uint8_t *bc = buf + (trailer_off - (size_t)bc_size);
+                if (bc_checksum32(bc, bc_size) == bc_sum) {
+                    for (size_t i = 0; i + key_len + 64u <= (size_t)bc_size; i++) {
+                        if (i > 0u && bc[i - 1u] != '\n' && bc[i - 1u] != ' ' &&
+                            bc[i - 1u] != '\0') {
+                            continue;
+                        }
+                        if (!match_bytes(bc + i, key, key_len)) continue;
+
+                        size_t val_off = i + key_len;
+                        if (val_off < (size_t)bc_size && bc[val_off] == '"') {
+                            val_off++;
+                        }
+                        if (val_off + 64u > (size_t)bc_size) continue;
+
+                        int all_hex = 1;
+                        for (size_t j = 0; j < 64u; j++) {
+                            if (!is_hex_byte(bc[val_off + j])) {
+                                all_hex = 0;
+                                break;
+                            }
+                        }
+                        if (!all_hex) continue;
+
+                        if (val_off + 64u < (size_t)bc_size &&
+                            !is_bootconfig_delim(bc[val_off + 64u])) {
+                            continue;
+                        }
+
+                        for (size_t j = 0; j < 32u; j++) {
+                            uint8_t byte = p->vbh[j];
+                            bc[val_off + 2u * j]      = (uint8_t)hex[(byte >> 4) & 0xfu];
+                            bc[val_off + 2u * j + 1u] = (uint8_t)hex[byte & 0xfu];
+                        }
+                        wr32(buf + trailer_off + 4u, bc_checksum32(bc, bc_size));
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
+        }
+        if (magic_off <= 8u) break;
+    }
+
+    return 0;
+}

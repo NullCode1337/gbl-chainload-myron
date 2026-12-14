@@ -13,8 +13,8 @@
     devices the reserve policy is inactive by design).
     Universal-baseline policies live in the slot wrappers themselves.
 
-    EbsHook is declared in HookCommon.h but not yet implemented; it is not
-    called here until its source file lands.
+    EbsHook wraps gBS->ExitBootServices when WantProfileSpoof is active so
+    androidboot.vbmeta.digest in bootconfig agrees with MODE2_PROFILE.vbh.
 **/
 #include <Library/UefiLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -31,6 +31,7 @@ VOID
 EFIAPI
 ProtocolHook_UninstallAll (VOID)
 {
+  UninstallEbsHook ();
   UninstallBlockIoHook ();
   UninstallSpssHook ();
   UninstallQseecomHook ();
@@ -137,6 +138,24 @@ ProtocolHook_InstallAll (
   Result->BlockIoInstalledSlots = 1;
   Result->BlockIoExpectedSlots  = 1;
 
+  /* 6. ExitBootServices -- Mode-2 bootconfig digest rewrite (when
+        profile-spoof cap is set). Rewrites androidboot.vbmeta.digest= in
+        #BOOTCONFIG\n from MODE2_PROFILE.vbh. Degrades cleanly if
+        KernelBaseAddr/KernelSize variables are absent. */
+  if (gManifest.WantProfileSpoof) {
+    Status = InstallEbsHook ();
+    if (EFI_ERROR (Status)) {
+      GBL_INFO ("ProtocolHookLib: EbsHook inactive (%r) - continuing\n", Status);
+      Result->EbsInstalledSlots = 0;
+    } else {
+      Result->EbsInstalledSlots = 1;
+    }
+    Result->EbsExpectedSlots = 1;
+  } else {
+    Result->EbsInstalledSlots = 0;
+    Result->EbsExpectedSlots  = 0;
+  }
+
   /* Aggregate -- all required hooks must be installed. */
   Result->UniversalRequiredOk =
     (Result->ScmInstalledSlots   > 0 &&
@@ -152,14 +171,15 @@ ProtocolHook_InstallAll (
 
   GBL_INFO (
     "ProtocolHookLib: installed (fakelock=%u profile_spoof=%u,"
-    " vb=%u/%u scm=%u/%u qsee=%u/%u spss=%u/%u blockio=%u/%u)\n",
+    " vb=%u/%u scm=%u/%u qsee=%u/%u spss=%u/%u blockio=%u/%u ebs=%u/%u)\n",
     (UINT32)gManifest.WantFakelockHook,
     (UINT32)gManifest.WantProfileSpoof,
     Result->VbInstalledSlots,      Result->VbExpectedSlots,
     Result->ScmInstalledSlots,     Result->ScmExpectedSlots,
     Result->QseecomInstalledSlots, Result->QseecomExpectedSlots,
     Result->SpssInstalledSlots,    Result->SpssExpectedSlots,
-    Result->BlockIoInstalledSlots, Result->BlockIoExpectedSlots
+    Result->BlockIoInstalledSlots, Result->BlockIoExpectedSlots,
+    Result->EbsInstalledSlots,     Result->EbsExpectedSlots
     );
   return EFI_SUCCESS;
 }

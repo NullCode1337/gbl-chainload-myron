@@ -27,6 +27,7 @@
   ScmHook.c
   SpssHook.c
   BlockIoHook.c
+  EbsHook.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -36,9 +37,14 @@
 [LibraryClasses]
   BaseLib
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
   PrintLib
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
   UefiLib
   GblPayloadLib
+
+[Guids]
+  gQcomTokenSpaceGuid
 

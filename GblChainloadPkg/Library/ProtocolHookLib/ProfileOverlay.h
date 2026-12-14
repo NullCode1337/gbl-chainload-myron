@@ -28,4 +28,11 @@ BOOLEAN EFIAPI
 ProfileOverlay_RewriteSpss (IN OUT VOID   *Info,
                             IN     UINT32  InfoLen);
 
+/* ExitBootServices bootconfig policy: rewrite androidboot.vbmeta.digest
+   inside a checksummed #BOOTCONFIG\n block within [ScanBuf, ScanBuf + ScanLen)
+   in place from the stored profile. Silent and allocation-free. */
+BOOLEAN EFIAPI
+ProfileOverlay_RewriteBootconfig (IN OUT UINT8  *ScanBuf,
+                                  IN     UINTN   ScanLen);
+
 #endif /* PROFILE_OVERLAY_H_ */

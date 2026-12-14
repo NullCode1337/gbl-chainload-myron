@@ -48,4 +48,17 @@ int gbl_profile_rewrite_km(uint32_t cmd_id, uint8_t *buf, uint32_t len,
 int gbl_profile_rewrite_spss(uint8_t *info, uint32_t info_len,
                              const struct gbl_mode2_profile *p);
 
+/* Android bootconfig v4 trailer magic and sizes (match Bootconfig.c). */
+#define GBL_BOOTCONFIG_MAGIC         "#BOOTCONFIG\n"
+#define GBL_BOOTCONFIG_MAGIC_LEN     12u
+#define GBL_BOOTCONFIG_TRAILER_LEN   20u
+
+/* Scan [buf, buf + len) backwards for a valid checksummed #BOOTCONFIG\n
+   trailer, rewrite `androidboot.vbmeta.digest=<64hex>` in place with
+   lowercase hex of `p->vbh[0..32)` (same length; preserves bootconfig
+   size), and update the 32-bit trailer checksum. Returns 1 if rewritten,
+   0 otherwise. Safe on NULL/short/corrupt buffers. */
+int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
+                                   const struct gbl_mode2_profile *p);
+
 #endif
