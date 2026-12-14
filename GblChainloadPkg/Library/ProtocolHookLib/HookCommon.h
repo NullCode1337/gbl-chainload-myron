@@ -27,6 +27,12 @@ EFI_STATUS InstallSpssHook (VOID);
 EFI_STATUS InstallBlockIoHook (VOID);
 EFI_STATUS InstallEbsHook (VOID);
 
+VOID UninstallQseecomHook (VOID);
+VOID UninstallScmHook (VOID);
+VOID UninstallVerifiedBootHook (VOID);
+VOID UninstallSpssHook (VOID);
+VOID UninstallBlockIoHook (VOID);
+
 /* ------------------------------------------------------------------
  * Reentry guard
  * ------------------------------------------------------------------ */

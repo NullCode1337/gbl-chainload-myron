@@ -37,12 +37,42 @@
 #include "HookCommon.h"
 #include "UniversalBaseline.h"
 
-STATIC QCOM_SCM_PROTOCOL     *gHookedScm          = NULL;
-STATIC QCOM_SCM_SYS_CALL      gOrigScmSysCall     = NULL;
-STATIC QCOM_SCM_FAST_CALL_2   gOrigScmFastCall2   = NULL;
-STATIC QCOM_SCM_SIP_SYS_CALL  gOrigScmSipSysCall  = NULL;
-STATIC QCOM_SCM_SEND_COMMAND  gOrigScmSendCommand = NULL;
-STATIC QCOM_SCM_QSEE_SYS_CALL gOrigScmQseeSysCall = NULL;
+STATIC QCOM_SCM_PROTOCOL       *gHookedScm            = NULL;
+STATIC QCOM_SCM_SYS_CALL        gOrigScmSysCall       = NULL;
+STATIC QCOM_SCM_FAST_CALL_2     gOrigScmFastCall2     = NULL;
+STATIC QCOM_SCM_SIP_SYS_CALL    gOrigScmSipSysCall    = NULL;
+STATIC QCOM_SCM_SEND_COMMAND    gOrigScmSendCommand   = NULL;
+STATIC QCOM_SCM_GET_CLIENT_ENV  gOrigScmGetClientEnv  = NULL;
+STATIC QCOM_SCM_QSEE_SYS_CALL   gOrigScmQseeSysCall   = NULL;
+
+/* Minimal SMCI / ObjectInvoke ABI matching QcomModulePkg/Library/avb/SmciInvokeUtils.h. */
+typedef INT32 (*SMCI_OBJECT_INVOKE) (
+  IN     VOID    *Context,
+  IN     UINT32   Op,
+  IN OUT VOID    *Args,
+  IN     UINT32   Counts
+  );
+
+typedef struct {
+  SMCI_OBJECT_INVOKE  Invoke;
+  VOID               *Context;
+} SMCI_OBJECT;
+
+typedef struct {
+  VOID   *Ptr;
+  UINTN   Size;
+} SMCI_OBJECT_BUF;
+
+typedef union {
+  SMCI_OBJECT_BUF  Buf;
+  SMCI_OBJECT      Obj;
+} SMCI_OBJECT_ARG;
+
+#define SMCI_ICLIENTENV_OP_OPEN  0u
+#define SMCI_OP_METHOD_MASK      0x0000FFFFu
+#define SMCI_OBJECT_OK           0
+
+STATIC SMCI_OBJECT_INVOKE  gOrigClientEnvInvoke = NULL;
 
 /* One guard for all five slots — see file header for rationale. */
 HOOK_REENTRY_DEFINE (gScmGuard);
@@ -615,6 +645,102 @@ HookedScmSendCommand (
   return Status;
 }
 
+STATIC INT32
+FakeNoopSmciInvoke (
+  IN     VOID    *Context,
+  IN     UINT32   Op,
+  IN OUT VOID    *Args,
+  IN     UINT32   Counts
+  )
+{
+  (VOID)Context;
+  (VOID)Args;
+  (VOID)Counts;
+
+  if ((Op & SMCI_OP_METHOD_MASK) == 0u) {
+    GBL_INFO ("scm-smci | IUpdateRollbackVersion::updateRollbackVersion | DROPPED (universal)\n");
+  }
+  return SMCI_OBJECT_OK;
+}
+
+STATIC INT32
+HookedClientEnvInvoke (
+  IN     VOID    *Context,
+  IN     UINT32   Op,
+  IN OUT VOID    *Args,
+  IN     UINT32   Counts
+  )
+{
+  SMCI_OBJECT_ARG  *ArgList;
+  UINT32            Method;
+  UINT32            Nbi, Nbo, Noi, Noo;
+  UINT32            Uid;
+
+  Method = Op & SMCI_OP_METHOD_MASK;
+  ArgList = (SMCI_OBJECT_ARG *)Args;
+  if (Method == SMCI_ICLIENTENV_OP_OPEN && ArgList != NULL) {
+    Nbi = (Counts      ) & 0xFu;
+    Nbo = (Counts >>  4) & 0xFu;
+    Noi = (Counts >>  8) & 0xFu;
+    Noo = (Counts >> 12) & 0xFu;
+    if (Nbi >= 1u && Noo >= 1u &&
+        ArgList[0].Buf.Ptr != NULL &&
+        ArgList[0].Buf.Size == sizeof (UINT32)) {
+      CopyMem (&Uid, ArgList[0].Buf.Ptr, sizeof (UINT32));
+      if (UniversalPolicy_ShouldDropSmciUid (Uid)) {
+        SMCI_OBJECT  FakeObj;
+        FakeObj.Invoke  = FakeNoopSmciInvoke;
+        FakeObj.Context = NULL;
+        ArgList[Nbi + Nbo + Noi].Obj = FakeObj;
+        return SMCI_OBJECT_OK;
+      }
+    }
+  }
+
+  if (gOrigClientEnvInvoke == NULL) {
+    return -1;
+  }
+  return gOrigClientEnvInvoke (Context, Op, Args, Counts);
+}
+
+STATIC EFI_STATUS EFIAPI
+HookedScmGetClientEnv (
+  IN  QCOM_SCM_PROTOCOL  *This,
+  OUT VOID               *ClientEnvObject
+  )
+{
+  EFI_STATUS    Status;
+  BOOLEAN       First;
+  SMCI_OBJECT  *Env;
+
+  First = HookEnter (&gScmGuard);
+
+  if (gOrigScmGetClientEnv == NULL) {
+    HookLeave (&gScmGuard);
+    return EFI_NOT_READY;
+  }
+
+  Status = gOrigScmGetClientEnv (This, ClientEnvObject);
+  if (!EFI_ERROR (Status) && ClientEnvObject != NULL) {
+    Env = (SMCI_OBJECT *)ClientEnvObject;
+    if (Env->Invoke != NULL && Env->Invoke != HookedClientEnvInvoke) {
+      if (gOrigClientEnvInvoke == NULL) {
+        gOrigClientEnvInvoke = Env->Invoke;
+      }
+      if (Env->Invoke == gOrigClientEnvInvoke) {
+        Env->Invoke = HookedClientEnvInvoke;
+      }
+    }
+  }
+
+  if (First) {
+    VERBOSE ("scm-get-client-env | env=%p | st=%r\n", ClientEnvObject, Status);
+  }
+
+  HookLeave (&gScmGuard);
+  return Status;
+}
+
 /* ---------------- installer ---------------- */
 
 EFI_STATUS
@@ -679,12 +805,55 @@ InstallScmHook (VOID)
     Print (L"ScmHook: ScmQseeSysCall slot is NULL — skipping\n");
   }
 
-  if (!HaveSipSysCall) {
-    Print (L"ScmHook: universal required ScmSipSysCall slot missing\n");
-    return EFI_NOT_READY;
+  if (Scm->ScmGetClientEnv != NULL) {
+    gOrigScmGetClientEnv = Scm->ScmGetClientEnv;
+    Scm->ScmGetClientEnv = HookedScmGetClientEnv;
+    Installed++;
+  } else {
+    GBL_INFO ("ScmHook: ScmGetClientEnv slot is NULL — skipping\n");
   }
 
   gHookedScm = Scm;
-  GBL_INFO ("ScmHook: installed %u of 5 slots\n", (UINT32)Installed);
+  if (!HaveSipSysCall) {
+    Print (L"ScmHook: universal required ScmSipSysCall slot missing\n");
+    UninstallScmHook ();
+    return EFI_NOT_READY;
+  }
+
+  GBL_INFO ("ScmHook: installed %u of 6 slots\n", (UINT32)Installed);
   return EFI_SUCCESS;
+}
+
+VOID
+UninstallScmHook (VOID)
+{
+  if (gHookedScm != NULL) {
+    if (gOrigScmSysCall != NULL) {
+      gHookedScm->ScmSysCall = gOrigScmSysCall;
+    }
+    if (gOrigScmFastCall2 != NULL) {
+      gHookedScm->ScmFastCall2 = gOrigScmFastCall2;
+    }
+    if (gOrigScmSipSysCall != NULL) {
+      gHookedScm->ScmSipSysCall = gOrigScmSipSysCall;
+    }
+    if (gOrigScmSendCommand != NULL) {
+      gHookedScm->ScmSendCommand = gOrigScmSendCommand;
+    }
+    if (gOrigScmGetClientEnv != NULL) {
+      gHookedScm->ScmGetClientEnv = gOrigScmGetClientEnv;
+    }
+    if (gOrigScmQseeSysCall != NULL) {
+      gHookedScm->ScmQseeSysCall = gOrigScmQseeSysCall;
+    }
+    gHookedScm = NULL;
+  }
+
+  gOrigScmSysCall      = NULL;
+  gOrigScmFastCall2    = NULL;
+  gOrigScmSipSysCall   = NULL;
+  gOrigScmSendCommand  = NULL;
+  gOrigScmGetClientEnv = NULL;
+  gOrigScmQseeSysCall  = NULL;
+  gOrigClientEnvInvoke = NULL;
 }

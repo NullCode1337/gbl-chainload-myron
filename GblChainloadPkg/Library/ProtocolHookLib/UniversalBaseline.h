@@ -20,4 +20,12 @@ UniversalPolicy_ShouldDropScmSip (
   OUT EFI_STATUS  *FakeStatus
   );
 
+/** If Uid is an SMCI service UID that must be suppressed universally
+    (e.g. CUpdateRollbackVersion 0x12b on HyperOS 4+ ABL), returns TRUE
+    so ScmHook's IClientEnv::open wrapper hands back a no-op object. **/
+BOOLEAN
+UniversalPolicy_ShouldDropSmciUid (
+  IN UINT32  Uid
+  );
+
 #endif

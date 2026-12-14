@@ -26,13 +26,89 @@
 #include <Library/DynamicPatchLib.h>
 #include <Library/ProtocolHookLib.h>
 #include <Library/GblPayloadLib.h>
+#include <Protocol/Security.h>
+#include <Protocol/Security2.h>
 
+#include "CachedPeGate.h"
 #include "../../Library/ProtocolHookLib/ProfileOverlay.h"
 extern VOID GblFastbootSetMode2Warning (IN CONST CHAR8 *Warning);
 
 #ifndef GBL_DEBUG
 # define GBL_DEBUG 0
 #endif
+
+typedef struct {
+  EFI_SECURITY_ARCH_PROTOCOL             *Sec;
+  EFI_SECURITY_FILE_AUTHENTICATION_STATE  OrigSecAuthState;
+  EFI_SECURITY2_ARCH_PROTOCOL            *Sec2;
+  EFI_SECURITY2_FILE_AUTHENTICATION       OrigSec2Auth;
+} BOOTFLOW_SEC_GUARD;
+
+STATIC EFI_STATUS EFIAPI
+BootFlowAllowSecState (
+  IN CONST EFI_SECURITY_ARCH_PROTOCOL  *This,
+  IN UINT32                             AuthenticationStatus,
+  IN CONST EFI_DEVICE_PATH_PROTOCOL    *File
+  )
+{
+  (VOID)This;
+  (VOID)AuthenticationStatus;
+  (VOID)File;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS EFIAPI
+BootFlowAllowSec2Auth (
+  IN CONST EFI_SECURITY2_ARCH_PROTOCOL  *This,
+  IN CONST EFI_DEVICE_PATH_PROTOCOL     *DevicePath,
+  IN VOID                               *FileBuffer,
+  IN UINTN                               FileSize,
+  IN BOOLEAN                            BootPolicy
+  )
+{
+  (VOID)This;
+  (VOID)DevicePath;
+  (VOID)FileBuffer;
+  (VOID)FileSize;
+  (VOID)BootPolicy;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID
+BootFlowAllowImageAuth (
+  OUT BOOTFLOW_SEC_GUARD  *Guard
+  )
+{
+  ZeroMem (Guard, sizeof (*Guard));
+
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiSecurityArchProtocolGuid, NULL,
+                                       (VOID **)&Guard->Sec)) &&
+      Guard->Sec != NULL) {
+    Guard->OrigSecAuthState = Guard->Sec->FileAuthenticationState;
+    Guard->Sec->FileAuthenticationState = BootFlowAllowSecState;
+  }
+
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiSecurity2ArchProtocolGuid, NULL,
+                                       (VOID **)&Guard->Sec2)) &&
+      Guard->Sec2 != NULL) {
+    Guard->OrigSec2Auth = Guard->Sec2->FileAuthentication;
+    Guard->Sec2->FileAuthentication = BootFlowAllowSec2Auth;
+  }
+}
+
+STATIC VOID
+BootFlowRestoreImageAuth (
+  IN OUT BOOTFLOW_SEC_GUARD  *Guard
+  )
+{
+  if (Guard->Sec != NULL && Guard->OrigSecAuthState != NULL) {
+    Guard->Sec->FileAuthenticationState = Guard->OrigSecAuthState;
+  }
+  if (Guard->Sec2 != NULL && Guard->OrigSec2Auth != NULL) {
+    Guard->Sec2->FileAuthentication = Guard->OrigSec2Auth;
+  }
+  ZeroMem (Guard, sizeof (*Guard));
+}
 
 /** Build the active abl partition name (L"abl_a" or L"abl_b") into Out. */
 STATIC EFI_STATUS
@@ -136,6 +212,17 @@ BootFlowChainLoad (VOID)
   /* Tier 1: cached ABL via GBLP1 overlay on EFISP. */
   Status = GblPayload_LoadCachedAbl (gImageHandle, &Pe, &PeSize);
   if (!EFI_ERROR (Status)) {
+    EFI_STATUS GateStatus = CachedPeGate_Validate (Pe, PeSize);
+    if (EFI_ERROR (GateStatus)) {
+      Print (L"BootFlow: cached ABL failed PE header validation (%r), falling back to Tier 2\n",
+             GateStatus);
+      FreePool (Pe);
+      Pe     = NULL;
+      PeSize = 0;
+      Status = GateStatus;
+    }
+  }
+  if (!EFI_ERROR (Status)) {
     Origin = "cached";
     GBL_INFO ("BootFlow: Tier 1 — loaded cached ABL (%u bytes)\n", PeSize);
   } else {
@@ -171,6 +258,12 @@ BootFlowChainLoad (VOID)
     GBL_INFO ("BootFlow: manifest — fakelock=%u spoof=%u\n",
               (UINT32)gManifest.WantFakelockHook,
               (UINT32)gManifest.WantProfileSpoof);
+    if (gManifest.WantFakelockHook && gManifest.WantProfileSpoof) {
+      Print (L"BootFlow: FATAL — conflicting manifest (fakelock + profile_spoof)\n");
+      FreePool (Pe);
+      Pe = NULL;
+      return EFI_INVALID_PARAMETER;
+    }
   }
 
   if (gManifest.WantProfileSpoof) {
@@ -218,11 +311,17 @@ BootFlowChainLoad (VOID)
   GBL_INFO ("BootFlow: LogFs close before LoadImage\n");
   LogFsClose ();
 
-  Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Pe, PeSize, &ImageHandle);
+  {
+    BOOTFLOW_SEC_GUARD SecGuard;
+    BootFlowAllowImageAuth (&SecGuard);
+    Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Pe, PeSize, &ImageHandle);
+    BootFlowRestoreImageAuth (&SecGuard);
+  }
   FreePool (Pe);
   Pe = NULL;
   if (EFI_ERROR (Status)) {
     Print (L"BootFlow: FATAL — LoadImage failed (%r)\n", Status);
+    ProtocolHook_UninstallAll ();
     return Status;
   }
 
@@ -232,6 +331,7 @@ BootFlowChainLoad (VOID)
 
   /* StartImage rarely returns — when it does, the chain is broken. */
   Print (L"BootFlow: FATAL — StartImage returned %r\n", Status);
+  ProtocolHook_UninstallAll ();
   if (ImageHandle != NULL) {
     gBS->UnloadImage (ImageHandle);
   }

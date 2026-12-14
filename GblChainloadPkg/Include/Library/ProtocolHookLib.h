@@ -32,4 +32,13 @@ ProtocolHook_InstallAll (
   OUT HOOK_INSTALL_RESULT  *Result
   );
 
+/** Restore all hooked protocol vtable slots installed by
+    ProtocolHook_InstallAll(). Safe to call even if only a subset of
+    slots were installed or if hooks are already uninstalled. **/
+VOID
+EFIAPI
+ProtocolHook_UninstallAll (
+  VOID
+  );
+
 #endif /* PROTOCOL_HOOK_LIB_H_ */

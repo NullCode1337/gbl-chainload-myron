@@ -169,3 +169,16 @@ InstallSpssHook (VOID)
             HookedShareKeyMintInfo, gOrigShareKeyMintInfo);
   return EFI_SUCCESS;
 }
+
+VOID
+UninstallSpssHook (VOID)
+{
+  if (gHookedSpss != NULL) {
+    if (gOrigShareKeyMintInfo != NULL) {
+      gHookedSpss->SPSSDxe_ShareKeyMintInfo = gOrigShareKeyMintInfo;
+    }
+    gHookedSpss = NULL;
+  }
+
+  gOrigShareKeyMintInfo = NULL;
+}

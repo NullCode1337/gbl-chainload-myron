@@ -424,3 +424,19 @@ InstallBlockIoHook (VOID)
             (UINT32)Installed, (UINT32)ReserveInstalled);
   return EFI_SUCCESS;
 }
+
+VOID
+UninstallBlockIoHook (VOID)
+{
+  UINTN  Index;
+
+  for (Index = 0; Index < gBlockIoRecordCount; Index++) {
+    if (gBlockIoRecords[Index].Active && gBlockIoRecords[Index].BlockIo != NULL) {
+      gBlockIoRecords[Index].BlockIo->ReadBlocks  = gBlockIoRecords[Index].OriginalReadBlocks;
+      gBlockIoRecords[Index].BlockIo->WriteBlocks = gBlockIoRecords[Index].OriginalWriteBlocks;
+    }
+  }
+
+  ZeroMem (gBlockIoRecords, sizeof (gBlockIoRecords));
+  gBlockIoRecordCount = 0;
+}

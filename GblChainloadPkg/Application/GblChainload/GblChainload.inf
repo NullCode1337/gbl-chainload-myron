@@ -114,6 +114,8 @@
   gEfiPartitionRecordGuid
   gEfiResetReasonProtocolGuid
   gQcomRngProtocolGuid
+  gEfiSecurityArchProtocolGuid
+  gEfiSecurity2ArchProtocolGuid
 
 [FixedPcd]
   gQcomTokenSpaceGuid.EnableMdtpSupport

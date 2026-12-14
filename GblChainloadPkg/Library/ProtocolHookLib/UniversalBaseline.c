@@ -30,6 +30,10 @@
 #define SCM_SIP_TZ_UPDATE_ROLLBACK_VER      0x0200011EU
 #define SCM_SIP_TZ_UPDATE_ROLLBACK_VER_AB   0x32000110U
 
+/* HyperOS 4+ ABL updates anti-rollback via SMCI IClientEnv::open(0x12b)
+   (CUpdateRollbackVersion) instead of legacy ScmSipSysCall. */
+#define SMCI_UID_UPDATE_ROLLBACK_VERSION    0x0000012BU
+
 BOOLEAN
 UniversalPolicy_ShouldDropScmSip (
   IN  UINT32       SmcId,
@@ -62,4 +66,17 @@ UniversalPolicy_ShouldDropScmSip (
     default:
       return FALSE;
   }
+}
+
+BOOLEAN
+UniversalPolicy_ShouldDropSmciUid (
+  IN UINT32  Uid
+  )
+{
+  if (Uid == SMCI_UID_UPDATE_ROLLBACK_VERSION) {
+    GBL_INFO ("scm-smci | open uid=0x%x(CUpdateRollbackVersion) | DROPPED (universal)\n",
+              Uid);
+    return TRUE;
+  }
+  return FALSE;
 }

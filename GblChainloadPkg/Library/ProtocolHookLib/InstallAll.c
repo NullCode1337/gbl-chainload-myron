@@ -27,6 +27,17 @@
 
 #include "HookCommon.h"
 
+VOID
+EFIAPI
+ProtocolHook_UninstallAll (VOID)
+{
+  UninstallBlockIoHook ();
+  UninstallSpssHook ();
+  UninstallQseecomHook ();
+  UninstallScmHook ();
+  UninstallVerifiedBootHook ();
+}
+
 EFI_STATUS
 EFIAPI
 ProtocolHook_InstallAll (
@@ -48,6 +59,7 @@ ProtocolHook_InstallAll (
     if (gManifest.WantFakelockHook) {
       Print (L"ProtocolHookLib: FATAL — VerifiedBoot install failed (%r), aborting chain-load\n",
              Status);
+      ProtocolHook_UninstallAll ();
       return Status;
     }
     Print (L"ProtocolHookLib: VerifiedBoot install failed (%r) - continuing (observation-only)\n",
@@ -63,6 +75,7 @@ ProtocolHook_InstallAll (
   if (EFI_ERROR (Status)) {
     Print (L"ProtocolHookLib: FATAL — SCM install failed (%r), aborting chain-load\n",
            Status);
+    ProtocolHook_UninstallAll ();
     return Status;
   }
   Result->ScmInstalledSlots = 1;
@@ -76,6 +89,7 @@ ProtocolHook_InstallAll (
     if (gManifest.WantFakelockHook || gManifest.WantProfileSpoof) {
       Print (L"ProtocolHookLib: FATAL — Qseecom install failed (%r), aborting chain-load\n",
              Status);
+      ProtocolHook_UninstallAll ();
       return Status;
     }
     Print (L"ProtocolHookLib: Qseecom install failed (%r) - continuing (observation-only)\n",
@@ -100,6 +114,7 @@ ProtocolHook_InstallAll (
     if (gManifest.WantProfileSpoof) {
       Print (L"ProtocolHookLib: FATAL — SPSS install failed (%r), aborting chain-load\n",
              Status);
+      ProtocolHook_UninstallAll ();
       return Status;
     }
     Print (L"ProtocolHookLib: SPSS install failed (%r) - continuing (observation-only)\n",
@@ -116,6 +131,7 @@ ProtocolHook_InstallAll (
   if (EFI_ERROR (Status)) {
     Print (L"ProtocolHookLib: FATAL — BlockIo install failed (%r), aborting chain-load\n",
            Status);
+    ProtocolHook_UninstallAll ();
     return Status;
   }
   Result->BlockIoInstalledSlots = 1;
@@ -128,6 +144,7 @@ ProtocolHook_InstallAll (
 
   if (!Result->UniversalRequiredOk) {
     Print (L"ProtocolHookLib: FATAL — universal baseline incomplete, aborting chain-load\n");
+    ProtocolHook_UninstallAll ();
     return EFI_NOT_READY;
   }
 

@@ -558,21 +558,72 @@ InstallVerifiedBootHook (VOID)
     Installed++;
   } else { Print (L"VerifiedBootHook: VBIsKeymasterEnabled NULL — skip\n"); }
 
+  gHookedVb = Vb;
   if (gManifest.WantFakelockHook) {
     if (!HaveRwDeviceState || !HaveResetState) {
       Print (L"VerifiedBootHook: fakelock-hook required slots missing "
              L"(rw=%u reset=%u)\n",
              (UINT32)HaveRwDeviceState, (UINT32)HaveResetState);
+      UninstallVerifiedBootHook ();
       return EFI_NOT_READY;
     }
     if (!HaveDeviceInit) {
       Print (L"VerifiedBootHook: fakelock-hook required slots missing (init=%u)\n",
              (UINT32)HaveDeviceInit);
+      UninstallVerifiedBootHook ();
       return EFI_NOT_READY;
     }
   }
 
-  gHookedVb = Vb;
   GBL_INFO ("VerifiedBootHook: installed %u of 10 slots\n", (UINT32)Installed);
   return EFI_SUCCESS;
+}
+
+VOID
+UninstallVerifiedBootHook (VOID)
+{
+  if (gHookedVb != NULL) {
+    if (gOrigVbRwDeviceState != NULL) {
+      gHookedVb->VBRwDeviceState = gOrigVbRwDeviceState;
+    }
+    if (gOrigVbDeviceInit != NULL) {
+      gHookedVb->VBDeviceInit = gOrigVbDeviceInit;
+    }
+    if (gOrigVbSendRot != NULL) {
+      gHookedVb->VBSendRot = gOrigVbSendRot;
+    }
+    if (gOrigVbSendMilestone != NULL) {
+      gHookedVb->VBSendMilestone = gOrigVbSendMilestone;
+    }
+    if (gOrigVbVerifyImage != NULL) {
+      gHookedVb->VBVerifyImage = gOrigVbVerifyImage;
+    }
+    if (gOrigVbResetState != NULL) {
+      gHookedVb->VBDeviceResetState = gOrigVbResetState;
+    }
+    if (gOrigVbIsDeviceSecure != NULL) {
+      gHookedVb->VBIsDeviceSecure = gOrigVbIsDeviceSecure;
+    }
+    if (gOrigVbGetBootState != NULL) {
+      gHookedVb->VBGetBootState = gOrigVbGetBootState;
+    }
+    if (gOrigVbGetCert != NULL) {
+      gHookedVb->VBGetCertFingerPrint = gOrigVbGetCert;
+    }
+    if (gOrigVbIsKmEnabled != NULL) {
+      gHookedVb->VBIsKeymasterEnabled = gOrigVbIsKmEnabled;
+    }
+    gHookedVb = NULL;
+  }
+
+  gOrigVbRwDeviceState  = NULL;
+  gOrigVbDeviceInit     = NULL;
+  gOrigVbSendRot        = NULL;
+  gOrigVbSendMilestone  = NULL;
+  gOrigVbVerifyImage    = NULL;
+  gOrigVbResetState     = NULL;
+  gOrigVbIsDeviceSecure = NULL;
+  gOrigVbGetBootState   = NULL;
+  gOrigVbGetCert        = NULL;
+  gOrigVbIsKmEnabled    = NULL;
 }

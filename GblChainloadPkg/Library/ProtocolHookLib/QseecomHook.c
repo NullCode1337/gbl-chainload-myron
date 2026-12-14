@@ -618,3 +618,22 @@ InstallQseecomHook (VOID)
             HookedStartApp, HookedSendCmd, gOriginalStartApp, gOriginalSendCmd);
   return EFI_SUCCESS;
 }
+
+VOID
+UninstallQseecomHook (VOID)
+{
+  if (gHookedProtocol != NULL) {
+    if (gOriginalStartApp != NULL) {
+      gHookedProtocol->QseecomStartApp = gOriginalStartApp;
+    }
+    if (gOriginalSendCmd != NULL) {
+      gHookedProtocol->QseecomSendCmd = gOriginalSendCmd;
+    }
+    gHookedProtocol = NULL;
+  }
+
+  gOriginalStartApp = NULL;
+  gOriginalSendCmd  = NULL;
+  gPhoenixHandle    = (UINT32)-1;
+  gOplusSecHandle   = (UINT32)-1;
+}
