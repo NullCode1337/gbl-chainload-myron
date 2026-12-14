@@ -32,6 +32,7 @@
 #include "CachedPeGate.h"
 #include "../../Library/ProtocolHookLib/ProfileOverlay.h"
 extern VOID GblFastbootSetMode2Warning (IN CONST CHAR8 *Warning);
+extern VOID EFIAPI GblEnsurePartitionInit (VOID);
 
 #ifndef GBL_DEBUG
 # define GBL_DEBUG 0
@@ -141,7 +142,8 @@ RunDynamicPatchOnSlotAbl (
   CHAR16        AblName[MAX_GPT_NAME_SIZE];
   PATCH_RESULT  PatchRes = {0};
 
-  /* 2a. Unwrap ABL PE from active slot. */
+  /* 2a. Populate partition table only when Tier 2 needs abl_<slot>, then unwrap. */
+  GblEnsurePartitionInit ();
   (VOID)ResolveActiveAblName (AblName, MAX_GPT_NAME_SIZE);
 
   Status = AblUnwrap_LoadFromPartition (AblName, Pe, PeSize);
@@ -191,6 +193,7 @@ BootFlowChainLoad (VOID)
   HOOK_INSTALL_RESULT  HookRes = {0};
   CHAR8               *Origin = "<none>";
 
+#if (GBL_DEBUG == 1) || (GBL_VERBOSE == 1)
   /* logfs was closed by EnterFastboot. Re-open here so BootFlow's per-step
      output (tier selection, patch outcomes, hook install, transition) is
      persisted to logfs even if the chainload red-states before the kernel
@@ -204,6 +207,7 @@ BootFlowChainLoad (VOID)
                 LogStatus);
     }
   }
+#endif
 
   GBL_INFO ("BootFlow: start\n");
 

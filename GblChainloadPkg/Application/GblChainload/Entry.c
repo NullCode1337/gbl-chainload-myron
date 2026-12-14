@@ -16,7 +16,6 @@
 #include <Library/PrintLib.h>
 #include <Library/DeviceInfo.h>
 #include <Library/PartitionTableUpdate.h>
-#include <Library/BootESP.h>
 #include <Library/LoadFVLib.h>
 #include <Library/LogFsLib.h>
 #include <Library/Recovery.h>
@@ -40,7 +39,11 @@ EFI_STATUS EFIAPI BootFlowChainLoad (VOID);
 #error "GBL_CHAINLOAD_VERSION must be defined by the build (VERSION file)"
 #endif
 
-#define KEY_WINDOW_MS  3000
+#if (GBL_AUTO == 1) || (GBL_DEBUG == 1)
+# define KEY_WINDOW_MS  3000
+#else
+# define KEY_WINDOW_MS  750
+#endif
 
 /*
  * Screen output is gated by GBL_DEBUG.
@@ -144,12 +147,38 @@ WaitForBootInterrupt (
   return KeyDetected;
 }
 
+STATIC BOOLEAN     gPartitionsInitialized = FALSE;
+STATIC BOOLEAN     gFastbootInitDone      = FALSE;
+STATIC EFI_HANDLE  gSavedImageHandle      = NULL;
+
+VOID
+EFIAPI
+GblEnsurePartitionInit (VOID)
+{
+  if (!gPartitionsInitialized) {
+    EnumeratePartitions ();
+    UpdatePartitionEntries ();
+    gPartitionsInitialized = TRUE;
+  }
+}
+
+STATIC VOID
+EnsureFastbootInit (VOID)
+{
+  if (!gFastbootInitDone) {
+    DeviceInfoInit ();
+    GblEnsurePartitionInit ();
+    LoadDriversFromCurrentFv (gSavedImageHandle);
+    gFastbootInitDone = TRUE;
+  }
+}
+
 STATIC VOID
 CommonEarlyInit (
   IN EFI_HANDLE  ImageHandle
   )
 {
-  EFI_STATUS Status;
+  gSavedImageHandle = ImageHandle;
 
   GBL_INFO ("gbl-chainload %a build=%a auto=%d debug=%d verbose=%d (%a %a)\n",
             GBL_CHAINLOAD_VERSION,
@@ -157,17 +186,15 @@ CommonEarlyInit (
             (int)GBL_AUTO, (int)GBL_DEBUG, (int)GBL_VERBOSE,
             __DATE__, __TIME__);
 
-  DeviceInfoInit ();
-  EnumeratePartitions ();
-  UpdatePartitionEntries ();
-  SignalSDDetection ();
-  LoadDriversFromCurrentFv (ImageHandle);
-
-  Status = LogFsInit ();
-  if (Status == EFI_NOT_FOUND) {
-    /* Always show fatal/recovery messages even with GBL_DEBUG=0. */
-    Print (L"!!! LOGFS PARTITION NOT FOUND - LOGGING TO CONSOLE ONLY !!!\n");
+#if (GBL_DEBUG == 1) || (GBL_VERBOSE == 1)
+  {
+    EFI_STATUS Status = LogFsInit ();
+    if (Status == EFI_NOT_FOUND) {
+      /* Always show fatal/recovery messages even with GBL_DEBUG=0. */
+      Print (L"!!! LOGFS PARTITION NOT FOUND - LOGGING TO CONSOLE ONLY !!!\n");
+    }
   }
+#endif
 }
 
 STATIC VOID
@@ -176,6 +203,7 @@ EnterFastboot (VOID)
   EFI_STATUS Status;
 
   SCR_PRINT (L"gbl-chainload: entering FastbootLib\n");
+  EnsureFastbootInit ();
   LogFsClose ();
 
   Status = FastbootInitialize ();
