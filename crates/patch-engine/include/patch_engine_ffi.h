@@ -97,6 +97,10 @@ void DynamicPatchLib_EnsureInitScoped(GBL_OEM oem, int include_abl_permissive);
  * Replaces DynamicPatch_Apply() from the deleted PatchEngine.c. */
 void DynamicPatch_Apply(uint8_t *buf, uint32_t size, PATCH_RESULT *result);
 
+/* Apply the DICE Normal-mode patch directly to an unwrapped ABL PE.
+ * Non-fatal if missed on unfamiliar builds. */
+PATCH_OUTCOME DynamicPatch_ApplyDiceMode(uint8_t *buf, uint32_t size);
+
 #ifdef __cplusplus
 }
 #endif

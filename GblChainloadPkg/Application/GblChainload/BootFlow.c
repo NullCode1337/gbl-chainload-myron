@@ -96,6 +96,11 @@ RunDynamicPatchOnSlotAbl (
     return EFI_NOT_READY;
   }
 
+  {
+    PATCH_OUTCOME DiceOutcome = DynamicPatch_ApplyDiceMode ((UINT8 *)*Pe, *PeSize);
+    GBL_INFO ("BootFlow: Tier 2 dice_mode -> %d\n", (int)DiceOutcome);
+  }
+
   return EFI_SUCCESS;
 }
 

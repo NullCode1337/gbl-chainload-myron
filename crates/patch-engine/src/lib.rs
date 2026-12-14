@@ -41,7 +41,6 @@ pub mod internal;
 pub mod abl_permissive;
 #[cfg(feature = "host")]
 pub mod oem;
-#[cfg(feature = "host")]
 pub mod dice_mode;
 #[cfg(feature = "host")]
 pub mod retired;

@@ -13,7 +13,14 @@ use crate::PatchOutcome;
 
 const MAIN_LOG: &[u8] = b"VB: PopulateBccParams: Parameter receivedis NULL\0";
 const DUMMY_LOG: &[u8] = b"VB: Setting Dummy DICE params\n\0";
-const SELECT_MODE: u32 = 0x1a89_0108; // csel w8, w8, w9, eq
+const SELECT_MODE_A: u32 = 0x1a89_0108; // csel w8, w8, w9, eq
+const CINC_A: u32 = 0x1a8a_0548; // cinc w8, w10, ne
+const RECOVERY_A: u32 = 0x5280_0069; // mov w9, #3
+
+const SELECT_MODE_B: u32 = 0x1a88_0128; // csel w8, w9, w8, eq (HyperOS 4 / newer Clang)
+const CINC_B: u32 = 0x1a8b_0569; // cinc w9, w11, ne
+const RECOVERY_B: u32 = 0x5280_0068; // mov w8, #3
+
 const NORMAL_MODE: u32 = 0x5280_0028; // mov w8, #1
 const DEBUG_MODE: u32 = 0x5280_0048; // mov w8, #2
 const NOP: u32 = 0xd503_201f;
@@ -42,21 +49,30 @@ fn main_site(buf: &[u8]) -> Result<usize, PatchOutcome> {
     let start = reference.saturating_sub(0x200);
     let mut site = None;
     for off in (start..reference).step_by(4) {
-        if off < 0x30 || off + 20 > buf.len()
+        if off < 0x30
+            || off + 20 > buf.len()
             || !is_pe_file_offset_in_executable_section(buf, off as u32, 4)
-            || !matches!(word(buf, off), SELECT_MODE | NORMAL_MODE)
         {
             continue;
         }
-        // The select follows `cinc w8,w10,ne` and `mov w9,#3`; the selected
-        // value is then stored into the BCC params global. Instruction
-        // scheduling differs slightly between builds, hence bounded windows.
-        let mut before = (off - 0x30..off).step_by(4);
-        if !before.clone().any(|p| word(buf, p) == 0x1a8a_0548)
-            || !before.any(|p| word(buf, p) == 0x5280_0069)
+        let w = word(buf, off);
+        if !matches!(w, SELECT_MODE_A | SELECT_MODE_B | NORMAL_MODE) {
+            continue;
+        }
+        // The select follows `cinc` + `mov #3` in either register-allocation
+        // variant; the selected value is then stored into the BCC params global.
+        // Instruction scheduling differs slightly between builds, hence bounded
+        // windows.
+        let before_has = |target: u32| (off - 0x30..off).step_by(4).any(|p| word(buf, p) == target);
+        let has_a = before_has(CINC_A) && before_has(RECOVERY_A);
+        let has_b = before_has(CINC_B) && before_has(RECOVERY_B);
+        let valid_pair = (w == SELECT_MODE_A && has_a)
+            || (w == SELECT_MODE_B && has_b)
+            || (w == NORMAL_MODE && (has_a || has_b));
+        if !valid_pair
             || !(off + 4..off + 20).step_by(4).any(|p| {
-                let w = word(buf, p);
-                w & 0xffc0_03ff == 0xb900_0128 // str w8, [x9, #imm]
+                let sw = word(buf, p);
+                sw & 0xffc0_03ff == 0xb900_0128 // str w8, [x9, #imm]
             })
         {
             continue;

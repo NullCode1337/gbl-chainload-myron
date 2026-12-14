@@ -100,6 +100,9 @@ def main():
         prog="efisp-package.py",
         description="Build a ready-to-flash EFISP payload off-device.")
     ap.add_argument("--abl", help="dumped ABL partition image")
+    ap.add_argument("--no-cached-abl", action="store_true",
+                    help="omit cached ABL from overlay so firmware uses Tier 2 "
+                         "dynamic patch of live abl_<slot> (valid with --mode 2)")
     ap.add_argument("--mode", choices=("0", "1", "2"))
     ap.add_argument("--efi", help="base mode-N.efi")
     ap.add_argument("--stock-vbmeta", help="stock vbmeta image (mode 2 only)")
@@ -121,14 +124,23 @@ def main():
         sys.exit(0)
 
     # required for normal operation (loosened above to allow --version)
-    for req in ("abl", "mode", "efi"):
+    for req in ("mode", "efi"):
         if not getattr(args, req):
             die(f"--{req} is required")
 
+    if args.no_cached_abl:
+        if args.abl:
+            die("--no-cached-abl cannot be combined with --abl")
+        if args.mode != "2":
+            die("--no-cached-abl is only valid with --mode 2")
+    elif not args.abl:
+        die("--abl is required unless --no-cached-abl is set")
+
     # --- pre-flight: every gate fires before any tool runs ---
-    for f in (args.abl, args.efi):
-        if not os.path.isfile(f):
-            die(f"input not found: {f}")
+    if not os.path.isfile(args.efi):
+        die(f"input not found: {args.efi}")
+    if args.abl and not os.path.isfile(args.abl):
+        die(f"input not found: {args.abl}")
     if args.mode == "2":
         if not args.stock_vbmeta:
             die("--mode 2 requires --stock-vbmeta")
@@ -140,26 +152,37 @@ def main():
 
     gbl_bin = _resolve_tool("gbl", args.bin_dir)
 
-    out = args.out or os.path.join(
-        "dist", "efisp-payload",
-        f"{os.path.splitext(os.path.basename(args.abl))[0]}-mode{args.mode}.efi")
+    if args.out:
+        out = args.out
+    elif args.no_cached_abl:
+        out = os.path.join("dist", "efisp-payload", "tier2-mode2.efi")
+    else:
+        out = os.path.join(
+            "dist", "efisp-payload",
+            f"{os.path.splitext(os.path.basename(args.abl))[0]}-mode{args.mode}.efi")
 
     tmp = tempfile.mkdtemp(prefix="efisp-package.")
     wrote_out = False
     try:
-        extracted = os.path.join(tmp, "extracted.efi")
-        patched   = os.path.join(tmp, "patched.efi")
-        payload   = os.path.join(tmp, "payload.bin")
+        payload = os.path.join(tmp, "payload.bin")
 
-        # 1. unwrap the ABL PE out of the partition image
-        run([gbl_bin, "unwrap", args.abl, extracted], "gbl unwrap")
+        pack_abl_args = []
+        if not args.no_cached_abl:
+            extracted = os.path.join(tmp, "extracted.efi")
+            patched   = os.path.join(tmp, "patched.efi")
 
-        # 2. patch — abl_permissive and DICE Normal apply for every mode;
-        # --oem adds the selected OEM group independently of mode.
-        patch_argv = [gbl_bin, "patch", "--in", extracted, "--out", patched]
-        if args.oem:
-            patch_argv += ["--oem", args.oem]
-        run(patch_argv, "gbl patch")
+            # 1. unwrap the ABL PE out of the partition image
+            run([gbl_bin, "unwrap", args.abl, extracted], "gbl unwrap")
+
+            # 2. patch — abl_permissive and DICE Normal apply for every mode;
+            # --oem adds the selected OEM group independently of mode.
+            patch_argv = [gbl_bin, "patch", "--in", extracted, "--out", patched]
+            if args.oem:
+                patch_argv += ["--oem", args.oem]
+            run(patch_argv, "gbl patch")
+            pack_abl_args = ["--cached-abl", patched,
+                             "--source", args.abl,
+                             "--extracted", extracted]
 
         # 3. mode 2: derive + compile the mode2 profile via `gbl mode2`.
         pack_extra = []
@@ -178,8 +201,7 @@ def main():
         #   mode 2 → 0x02 WANT_PROFILE_SPOOF
         manifest_bits = {"0": "0x00", "1": "0x01", "2": "0x02"}[args.mode]
         run([gbl_bin, "pack",
-             "--cached-abl", patched, "--source", args.abl,
-             "--extracted", extracted, *pack_extra,
+             *pack_abl_args, *pack_extra,
              "--manifest", manifest_bits,
              "--out", payload],
             "gbl pack")

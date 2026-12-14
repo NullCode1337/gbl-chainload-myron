@@ -165,6 +165,22 @@ pub unsafe extern "C" fn DynamicPatch_Apply(
     );
 }
 
+/// Apply the DICE Normal-mode patch directly to `buf[0..size]`.
+///
+/// # Safety
+/// `buf` must be NULL or point to `size` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn DynamicPatch_ApplyDiceMode(
+    buf: *mut u8,
+    size: u32,
+) -> CPatchOutcome {
+    if buf.is_null() || size == 0 {
+        return CPatchOutcome::Miss;
+    }
+    let slice = core::slice::from_raw_parts_mut(buf, size as usize);
+    crate::dice_mode::apply(slice).into()
+}
+
 // --- Compile-time wire-ABI assertions --------------------------------
 
 const _: () = {
