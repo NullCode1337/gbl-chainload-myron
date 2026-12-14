@@ -11,7 +11,7 @@
 #define GBL_PE_MACHINE_ARM64     0xAA64u
 #define GBL_PE32PLUS_OPT_MAGIC   0x020Bu
 
-STATIC INLINE UINT16
+static inline UINT16
 CachedPeReadU16 (
   IN CONST UINT8  *Buf,
   IN UINTN         Offset
@@ -20,7 +20,7 @@ CachedPeReadU16 (
   return (UINT16)Buf[Offset] | ((UINT16)Buf[Offset + 1] << 8);
 }
 
-STATIC INLINE UINT32
+static inline UINT32
 CachedPeReadU32 (
   IN CONST UINT8  *Buf,
   IN UINTN         Offset
