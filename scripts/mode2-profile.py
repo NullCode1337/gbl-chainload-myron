@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
 import re
 import struct
@@ -53,7 +55,13 @@ def _import_avbtool():
         if path.is_file():
             sys.path.insert(0, str(path.parent))
             try:
-                return __import__(path.stem), path
+                if path.suffix == ".py":
+                    return __import__(path.stem), path
+                loader = importlib.machinery.SourceFileLoader("avbtool", str(path))
+                spec = importlib.util.spec_from_loader("avbtool", loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod, path
             except Exception as e:
                 print(f"warning: failed to import {path}: {e}", file=sys.stderr)
     raise SystemExit(
@@ -91,25 +99,98 @@ def _parse_props(blob: bytes, avbtool) -> dict:
     return props
 
 
-def _compute_vbh(blob: bytes, avbtool) -> bytes:
-    """vbh = sha256 of the meaningful vbmeta bytes (header + auth + aux blocks).
-
-    This intentionally hashes only the root vbmeta (header + auth + aux);
-    `avbtool calculate_vbmeta_digest` additionally hashes chain-partition vbmeta
-    blobs and produces a different value on images with chain descriptors; the
-    device ABL's SET_VBH receives only the root digest.  We compute it inline
-    rather than spawning the subprocess so that chain-partition images
-    (boot.img, dtbo.img, …) do not need to be present alongside the vbmeta
-    fixture.
-    """
-    header = avbtool.AvbVBMetaHeader(blob[:256])
+def _read_vbmeta_blob_and_descriptors(image_path: Path, avbtool):
+    """Extract (vbmeta_blob, descriptors) from a raw or footer'd/sparse image."""
+    avb = avbtool.Avb()
+    image = avbtool.ImageHandler(str(image_path), read_only=True)
+    footer, header, descriptors, _ = avb._parse_image(image)
+    offset = footer.vbmeta_offset if footer else 0
     size = (header.SIZE
             + header.authentication_data_block_size
             + header.auxiliary_data_block_size)
-    if size > len(blob):
+    image.seek(offset)
+    blob = image.read(size)
+    if len(blob) != size:
         raise SystemExit(
-            f"error: vbmeta blob declares {size} bytes but file is only {len(blob)}")
-    return hashlib.sha256(blob[:size]).digest()
+            f"error: {image_path}: truncated vbmeta (expected {size} bytes, got {len(blob)})")
+    return blob, descriptors
+
+
+def _resolve_sibling_image(search_dir: Path, part_name: str, ext: str) -> Path:
+    if ext:
+        return search_dir / f"{part_name}{ext}"
+    plain = search_dir / part_name
+    if plain.is_file():
+        return plain
+    return search_dir / f"{part_name}.img"
+
+
+def _compute_vbh(
+    vbmeta_path: Path,
+    root_blob: bytes,
+    descriptors,
+    avbtool,
+    images_dir: Path | None,
+    require_chain: bool,
+) -> tuple[bytes, list[str]]:
+    """vbh = sha256(root_vbmeta || chained_vbmeta_0 || ...), matching
+    `avbtool calculate_vbmeta_digest` and ABL's `ComputeVbMetaDigest()`.
+    """
+    chain_parts = [
+        desc.partition_name.decode() if isinstance(desc.partition_name, bytes) else desc.partition_name
+        for desc in descriptors
+        if isinstance(desc, avbtool.AvbChainPartitionDescriptor)
+    ]
+
+    search_dir = images_dir if images_dir is not None else vbmeta_path.parent
+    ext = vbmeta_path.suffix
+
+    found = []
+    missing = []
+    for part in chain_parts:
+        cand = _resolve_sibling_image(search_dir, part, ext)
+        if cand.is_file():
+            found.append((part, cand))
+        else:
+            missing.append((part, cand))
+
+    hasher = hashlib.sha256()
+    hasher.update(root_blob)
+    chained_names: list[str] = []
+
+    if chain_parts:
+        if not missing:
+            for part, cand in found:
+                ch_blob, _ = _read_vbmeta_blob_and_descriptors(cand, avbtool)
+                hasher.update(ch_blob)
+                chained_names.append(part)
+        elif found or images_dir is not None or require_chain:
+            missing_str = ", ".join(str(p) for _, p in missing)
+            raise SystemExit(
+                f"error: vbmeta chains [{', '.join(chain_parts)}] in {search_dir}, "
+                f"missing sibling image(s): {missing_str}"
+            )
+        else:
+            print(
+                f"warning: vbmeta defines chain partitions ({', '.join(chain_parts)}) "
+                f"but none were found in {search_dir}; vbh covers root vbmeta only "
+                f"(RKP will report vbmeta_digest: NOT_APPROVED on chained AVB devices "
+                f"-- pass --images-dir or keep sibling images alongside vbmeta)",
+                file=sys.stderr,
+            )
+
+    return hasher.digest(), chained_names
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 # ===================== encoders =====================
@@ -153,15 +234,21 @@ def cmd_derive(args) -> int:
     if not vbmeta_path.is_file():
         raise SystemExit(f"error: vbmeta image not found: {vbmeta_path}")
 
+    images_dir = Path(args.images_dir) if args.images_dir else None
+    if images_dir is not None and not images_dir.is_dir():
+        raise SystemExit(f"error: --images-dir is not a directory: {images_dir}")
+
     avbtool, _avbtool_path = _import_avbtool()
-    blob = vbmeta_path.read_bytes()
+    blob, descriptors = _read_vbmeta_blob_and_descriptors(vbmeta_path, avbtool)
 
     pubkey = _read_pubkey_blob(blob, avbtool, vbmeta_path)
     props = _parse_props(blob, avbtool)
 
     rot_digest = hashlib.sha256(pubkey + b"\x00").digest()
     pubkey_digest = hashlib.sha256(pubkey).digest()
-    vbh = _compute_vbh(blob, avbtool)
+    vbh, chained_names = _compute_vbh(
+        vbmeta_path, blob, descriptors, avbtool, images_dir, args.require_chain
+    )
 
     # os_version / security_patch sources: the classic boot.* keys are
     # preferred; GKI-era vbmetas (e.g. Xiaomi sm8850) may carry only the
@@ -184,11 +271,13 @@ def cmd_derive(args) -> int:
     os_ver = _encode_os_version(os_ver_str)
     spl = _encode_spl(spl_str)
 
-    src_sha = hashlib.sha256(blob).hexdigest()
+    src_sha = _sha256_file(vbmeta_path)
+    chained_line = f"# chained: {', '.join(chained_names)}\n" if chained_names else ""
     toml = (
         f"# generated by mode2-profile derive\n"
         f"# source: {vbmeta_path!r}\n"
         f"# sha256: {src_sha}\n"
+        f"{chained_line}"
         f"# os_version: {os_ver_str!r} -> 0x{os_ver:x}   "
         f"spl: {spl_str!r} -> 0x{spl:x}\n"
         f"version        = 1\n"
@@ -205,6 +294,8 @@ def cmd_derive(args) -> int:
     print(f"  rot_digest    = {rot_digest.hex()}")
     print(f"  pubkey_digest = {pubkey_digest.hex()}")
     print(f"  vbh           = {vbh.hex()}")
+    if chained_names:
+        print(f"  chained       = {', '.join(chained_names)}")
     print(f"  os_version    = {os_ver_str!r} -> 0x{os_ver:x}")
     print(f"  spl           = {spl_str!r} -> 0x{spl:x}")
     return 0
@@ -281,6 +372,10 @@ def main() -> int:
     d = sub.add_parser("derive", help="derive a profile TOML from a vbmeta image")
     d.add_argument("vbmeta", help="stock vbmeta.img")
     d.add_argument("-o", "--output", required=True, help="output profile TOML path")
+    d.add_argument("--images-dir", default=None,
+                   help="directory containing CHAIN_PARTITION sibling images")
+    d.add_argument("--require-chain", action="store_true",
+                   help="fail if CHAIN_PARTITION sibling images are missing")
     d.set_defaults(func=cmd_derive)
 
     c = sub.add_parser("compile", help="compile a profile TOML to a 120-byte binary")

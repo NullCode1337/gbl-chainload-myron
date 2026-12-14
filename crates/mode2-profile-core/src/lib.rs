@@ -53,6 +53,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod ffi;
+#[cfg(feature = "std")]
+pub mod image_io;
 
 // --- Wire constants ---------------------------------------------------
 //
@@ -342,56 +344,108 @@ const AVB_VBMETA_MAGIC: &[u8; 4] = b"AVB0";
 #[cfg(feature = "std")]
 const AVB_VBMETA_HEADER_SIZE: usize = 256;
 #[cfg(feature = "std")]
+const AVBF_MAGIC: &[u8; 4] = b"AVBf";
+#[cfg(feature = "std")]
+const AVBF_FOOTER_SIZE: usize = 64;
+#[cfg(feature = "std")]
 const AVB_DESC_TAG_PROPERTY: u64 = 0;
+#[cfg(feature = "std")]
+const AVB_DESC_TAG_CHAIN_PARTITION: u64 = 4;
+
+/// Extra metadata returned alongside [`Profile`] by [`derive_detailed_with_chained`].
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedInfo {
+    pub profile: Profile,
+    pub os_version: String,
+    pub security_patch: String,
+    pub chain_partitions: Vec<String>,
+}
+
+#[cfg(feature = "std")]
+fn read_u32_be(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
 
 #[cfg(feature = "std")]
 fn read_u64_be(b: &[u8]) -> u64 {
     u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// Derive a mode2 [`Profile`] from a stock vbmeta image.
+/// Extract the exact AVB vbmeta struct (`256 + auth + aux`) from an image slice.
 ///
-/// The profile carries:
-/// - `rot_digest = SHA256(pubkey || 0x00)`
-/// - `pubkey_digest = SHA256(pubkey)`
-/// - `vbh = SHA256(vbmeta[0..header+auth+aux])`
-/// - `system_version` / `system_spl` encoded from the
-///   `com.android.build.boot.os_version` and
-///   `com.android.build.boot.security_patch` property descriptors, falling
-///   back to the `init_boot.*` equivalents when the vbmeta carries only
-///   those (GKI-era vbmetas, e.g. Xiaomi sm8850). `boot.*` wins when both
-///   are present.
-///
-/// `is_unlocked` defaults to 0, `color` defaults to 0 (GREEN) — matches
-/// the Python reference (`tools/mode2-profile/mode2-profile.py
-/// cmd_derive`) and the host C tool. Callers that need a different
-/// boot-state profile edit the resulting TOML before [`compile`].
+/// If the image carries a trailing 64-byte `AVBf` footer, follows
+/// `footer.vbmeta_offset`; otherwise parses the `AVB0` header at offset 0.
 #[cfg(feature = "std")]
-pub fn derive(vbmeta: &[u8]) -> Result<Profile, DeriveError> {
-    use sha2::{Digest, Sha256};
-
-    if vbmeta.len() < AVB_VBMETA_HEADER_SIZE {
+pub fn extract_vbmeta_blob(image: &[u8]) -> Result<&[u8], DeriveError> {
+    if image.len() < AVB_VBMETA_HEADER_SIZE {
         return Err(DeriveError::TooSmall);
     }
-    if &vbmeta[0..4] != &AVB_VBMETA_MAGIC[..] {
+
+    let mut offset = 0usize;
+    if image.len() >= AVBF_FOOTER_SIZE {
+        let footer = &image[image.len() - AVBF_FOOTER_SIZE..];
+        if &footer[0..4] == &AVBF_MAGIC[..] {
+            let f_off = read_u64_be(&footer[20..28]);
+            let f_size = read_u64_be(&footer[28..36]);
+            if f_size < AVB_VBMETA_HEADER_SIZE as u64
+                || f_off
+                    .checked_add(f_size)
+                    .map_or(true, |end| end > image.len() as u64)
+            {
+                return Err(DeriveError::MalformedHeader);
+            }
+            offset = f_off as usize;
+        }
+    }
+
+    let slice = &image[offset..];
+    if slice.len() < AVB_VBMETA_HEADER_SIZE {
+        return Err(DeriveError::TooSmall);
+    }
+    if &slice[0..4] != &AVB_VBMETA_MAGIC[..] {
         return Err(DeriveError::BadMagic);
     }
 
+    let auth_size = read_u64_be(&slice[12..20]);
+    let aux_size = read_u64_be(&slice[20..28]);
+    let vbmeta_total = (AVB_VBMETA_HEADER_SIZE as u64)
+        .checked_add(auth_size)
+        .and_then(|x| x.checked_add(aux_size))
+        .ok_or(DeriveError::MalformedHeader)?;
+    if vbmeta_total > slice.len() as u64 {
+        return Err(DeriveError::MalformedHeader);
+    }
+    Ok(&slice[..vbmeta_total as usize])
+}
+
+/// Return the partition names of all `CHAIN_PARTITION` descriptors in `vbmeta`,
+/// in descriptor order.
+#[cfg(feature = "std")]
+pub fn chain_partition_names(vbmeta: &[u8]) -> Result<Vec<String>, DeriveError> {
+    let parsed = parse_vbmeta_fields(vbmeta)?;
+    Ok(parsed.chain_partitions)
+}
+
+#[cfg(feature = "std")]
+struct ParsedRoot<'a> {
+    vbmeta_blob: &'a [u8],
+    pubkey: &'a [u8],
+    os_version: &'a str,
+    security_patch: &'a str,
+    chain_partitions: Vec<String>,
+}
+
+#[cfg(feature = "std")]
+fn parse_vbmeta_fields(image: &[u8]) -> Result<ParsedRoot<'_>, DeriveError> {
+    let vbmeta = extract_vbmeta_blob(image)?;
+
     // Header layout (big-endian, libavb avb_vbmeta_image.h; field offsets
     // mirror AvbParse.c's AvbParse_VbmetaHeader):
-    //   off   4..  8 : major version (u32 BE)
-    //   off   8.. 12 : minor version (u32 BE)
     //   off  12.. 20 : authentication_data_block_size (u64 BE)
     //   off  20.. 28 : auxiliary_data_block_size      (u64 BE)
-    //   off  28.. 32 : algorithm_type (u32 BE)         — unused
-    //   off  32.. 40 : hash_offset (u64 BE)            — unused
-    //   off  40.. 48 : hash_size                       — unused
-    //   off  48.. 56 : signature_offset                — unused
-    //   off  56.. 64 : signature_size                  — unused
     //   off  64.. 72 : public_key_offset (u64 BE)
     //   off  72.. 80 : public_key_size (u64 BE)
-    //   off  80.. 88 : public_key_metadata_offset     — unused
-    //   off  88.. 96 : public_key_metadata_size       — unused
     //   off  96..104 : descriptors_offset (u64 BE)
     //   off 104..112 : descriptors_size (u64 BE)
     let auth_size = read_u64_be(&vbmeta[12..20]);
@@ -401,18 +455,10 @@ pub fn derive(vbmeta: &[u8]) -> Result<Profile, DeriveError> {
     let desc_off = read_u64_be(&vbmeta[96..104]);
     let desc_size = read_u64_be(&vbmeta[104..112]);
 
-    let header_size = AVB_VBMETA_HEADER_SIZE as u64;
-    let vbmeta_total = header_size
-        .checked_add(auth_size)
-        .and_then(|x| x.checked_add(aux_size))
-        .ok_or(DeriveError::MalformedHeader)?;
-    if vbmeta_total > vbmeta.len() as u64 {
-        return Err(DeriveError::MalformedHeader);
-    }
     if pk_size == 0 {
         return Err(DeriveError::NoPublicKey);
     }
-    let aux_off = header_size + auth_size;
+    let aux_off = AVB_VBMETA_HEADER_SIZE as u64 + auth_size;
     if pk_off > aux_size || pk_size > aux_size.saturating_sub(pk_off) {
         return Err(DeriveError::PublicKeyPastAux);
     }
@@ -424,55 +470,38 @@ pub fn derive(vbmeta: &[u8]) -> Result<Profile, DeriveError> {
     let pubkey_end = pubkey_start + pk_size as usize;
     let pubkey = &vbmeta[pubkey_start..pubkey_end];
 
-    // rot_digest = SHA256(pubkey || 0x00)
-    let mut h = Sha256::new();
-    h.update(pubkey);
-    h.update([0u8]);
-    let rot_digest: [u8; 32] = h.finalize().into();
-
-    // pubkey_digest = SHA256(pubkey)
-    let pubkey_digest: [u8; 32] = Sha256::digest(pubkey).into();
-
-    // vbh = SHA256(vbmeta[0..header+auth+aux])
-    let vbh: [u8; 32] = Sha256::digest(&vbmeta[..vbmeta_total as usize]).into();
-
-    // Walk property descriptors in [desc_off, desc_off+desc_size).
     let aux_block_start = aux_off as usize;
     let mut cursor = desc_off as usize;
     let walk_end = (desc_off + desc_size) as usize;
-    // os_version / security_patch sources. The classic boot.* keys are
-    // preferred; GKI-era vbmetas (e.g. Xiaomi sm8850) may carry only the
-    // init_boot.* equivalents, so those fill in when boot.* is absent.
     let mut os_boot: Option<&str> = None;
     let mut os_init_boot: Option<&str> = None;
     let mut spl_boot: Option<&str> = None;
     let mut spl_init_boot: Option<&str> = None;
+    let mut chain_partitions = Vec::new();
 
     // Descriptor header: tag(u64 BE), num_bytes_following(u64 BE).
     while cursor + 16 <= walk_end {
         let h_start = aux_block_start + cursor;
         let tag = read_u64_be(&vbmeta[h_start..h_start + 8]);
         let nbf = read_u64_be(&vbmeta[h_start + 8..h_start + 16]);
-        // Total descriptor size = 16-byte header + num_bytes_following,
-        // rounded up to 8 (libavb's AVB_DESCRIPTOR_ALIGNMENT). We
-        // don't strictly need the rounding here — we advance the cursor
-        // by the exact body size — but bounds-check matches libavb.
         let body_start = cursor + 16;
-        let body_end = body_start.checked_add(nbf as usize).ok_or(DeriveError::MalformedHeader)?;
+        let body_end = body_start
+            .checked_add(nbf as usize)
+            .ok_or(DeriveError::MalformedHeader)?;
         if body_end > walk_end {
             break;
         }
 
+        let body = &vbmeta[aux_block_start + body_start..aux_block_start + body_end];
         if tag == AVB_DESC_TAG_PROPERTY && nbf >= 16 {
             // Property descriptor body:
             //   u64 BE key_num_bytes (klen)
             //   u64 BE value_num_bytes (vlen)
             //   key[klen] '\0' value[vlen] '\0'
-            let body = &vbmeta[aux_block_start + body_start..aux_block_start + body_end];
             let klen = read_u64_be(&body[0..8]) as usize;
             let vlen = read_u64_be(&body[8..16]) as usize;
-            // After the two u64 lengths we need klen + 1 + vlen + 1 bytes.
-            let need = klen.checked_add(1)
+            let need = klen
+                .checked_add(1)
                 .and_then(|x| x.checked_add(vlen))
                 .and_then(|x| x.checked_add(1));
             if let Some(need) = need {
@@ -498,30 +527,119 @@ pub fn derive(vbmeta: &[u8]) -> Result<Profile, DeriveError> {
                     }
                 }
             }
+        } else if tag == AVB_DESC_TAG_CHAIN_PARTITION && body.len() >= 76 {
+            // AvbChainPartitionDescriptor body (after 16-byte descriptor header):
+            //   0..4   rollback_index_location (u32 BE)
+            //   4..8   partition_name_len      (u32 BE)
+            //   8..12  public_key_len          (u32 BE)
+            //  12..16  flags                   (u32 BE)
+            //  16..76  reserved[60]
+            //  76..    partition_name[name_len] || public_key[pk_len]
+            let name_len = read_u32_be(&body[4..8]) as usize;
+            if let Some(name_end) = 76usize.checked_add(name_len) {
+                if name_end <= body.len() {
+                    if let Ok(name) = core::str::from_utf8(&body[76..name_end]) {
+                        let name = name.trim_end_matches('\0');
+                        if !name.is_empty() {
+                            chain_partitions.push(String::from(name));
+                        }
+                    }
+                }
+            }
         }
         cursor = body_end;
     }
 
-    let os_ver_str = os_boot
+    let os_version = os_boot
         .or(os_init_boot)
         .ok_or(DeriveError::NoOsVersionProperty)?;
-    let spl_str = spl_boot
+    let security_patch = spl_boot
         .or(spl_init_boot)
         .ok_or(DeriveError::NoSecurityPatchProperty)?;
-    let system_version = encode_os_version(os_ver_str)?;
-    let system_spl = encode_spl(spl_str)?;
 
-    Ok(Profile {
-        magic: *GBL_M2P_MAGIC,
-        version: GBL_M2P_VERSION,
-        reserved: 0,
-        is_unlocked: 0,
-        color: 0,
-        system_version,
-        system_spl,
-        rot_digest,
-        pubkey_digest,
-        vbh,
+    Ok(ParsedRoot {
+        vbmeta_blob: vbmeta,
+        pubkey,
+        os_version,
+        security_patch,
+        chain_partitions,
+    })
+}
+
+/// Derive a mode2 [`Profile`] from a root vbmeta image alone (no chained images).
+///
+/// Prefer [`derive_with_chained`] when chained partition images (`boot`,
+/// `recovery`, `vbmeta_system`, ...) are available so `vbh` matches
+/// `avbtool calculate_vbmeta_digest` and ABL's `ComputeVbMetaDigest()`.
+#[cfg(feature = "std")]
+pub fn derive(vbmeta: &[u8]) -> Result<Profile, DeriveError> {
+    derive_with_chained(vbmeta, &[])
+}
+
+/// Derive a mode2 [`Profile`] from a root vbmeta image plus its chained
+/// partition images in descriptor order.
+///
+/// Each slice in `chained_images` may be either a standalone vbmeta image
+/// (e.g., `vbmeta_system.img`) or a footer'd partition image (`boot.img`,
+/// `recovery.img`). `vbh` is `SHA256(root_vbmeta || chain_0 || ...)`
+/// matching `avbtool calculate_vbmeta_digest` and Qualcomm ABL's
+/// `ComputeVbMetaDigest()`.
+#[cfg(feature = "std")]
+pub fn derive_with_chained(
+    vbmeta: &[u8],
+    chained_images: &[&[u8]],
+) -> Result<Profile, DeriveError> {
+    derive_detailed_with_chained(vbmeta, chained_images).map(|d| d.profile)
+}
+
+/// Like [`derive_with_chained`], also returning the raw `os_version`,
+/// `security_patch`, and `CHAIN_PARTITION` names for TOML provenance output.
+#[cfg(feature = "std")]
+pub fn derive_detailed_with_chained(
+    vbmeta: &[u8],
+    chained_images: &[&[u8]],
+) -> Result<DerivedInfo, DeriveError> {
+    use sha2::{Digest, Sha256};
+
+    let parsed = parse_vbmeta_fields(vbmeta)?;
+
+    // rot_digest = SHA256(pubkey || 0x00)
+    let mut h = Sha256::new();
+    h.update(parsed.pubkey);
+    h.update([0u8]);
+    let rot_digest: [u8; 32] = h.finalize().into();
+
+    // pubkey_digest = SHA256(pubkey)
+    let pubkey_digest: [u8; 32] = Sha256::digest(parsed.pubkey).into();
+
+    // vbh = SHA256(root_vbmeta || chained_vbmeta_0 || ...)
+    let mut vbh_hasher = Sha256::new();
+    vbh_hasher.update(parsed.vbmeta_blob);
+    for ch in chained_images {
+        let ch_blob = extract_vbmeta_blob(ch)?;
+        vbh_hasher.update(ch_blob);
+    }
+    let vbh: [u8; 32] = vbh_hasher.finalize().into();
+
+    let system_version = encode_os_version(parsed.os_version)?;
+    let system_spl = encode_spl(parsed.security_patch)?;
+
+    Ok(DerivedInfo {
+        profile: Profile {
+            magic: *GBL_M2P_MAGIC,
+            version: GBL_M2P_VERSION,
+            reserved: 0,
+            is_unlocked: 0,
+            color: 0,
+            system_version,
+            system_spl,
+            rot_digest,
+            pubkey_digest,
+            vbh,
+        },
+        os_version: String::from(parsed.os_version),
+        security_patch: String::from(parsed.security_patch),
+        chain_partitions: parsed.chain_partitions,
     })
 }
 
@@ -815,5 +933,125 @@ mod tests {
 
         let v = synth_vbmeta(&[("com.android.build.boot.os_version", "16")]);
         assert!(matches!(derive(&v), Err(DeriveError::NoSecurityPatchProperty)));
+    }
+
+    fn synth_vbmeta_with_chains(props: &[(&str, &str)], chains: &[&str]) -> Vec<u8> {
+        fn write_u64_be(v: &mut [u8], off: usize, x: u64) {
+            v[off..off + 8].copy_from_slice(&x.to_be_bytes());
+        }
+        fn prop_desc(key: &str, val: &str) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(key.len() as u64).to_be_bytes());
+            body.extend_from_slice(&(val.len() as u64).to_be_bytes());
+            body.extend_from_slice(key.as_bytes());
+            body.push(0);
+            body.extend_from_slice(val.as_bytes());
+            body.push(0);
+            while body.len() % 8 != 0 {
+                body.push(0);
+            }
+            let mut d = Vec::new();
+            d.extend_from_slice(&AVB_DESC_TAG_PROPERTY.to_be_bytes());
+            d.extend_from_slice(&(body.len() as u64).to_be_bytes());
+            d.extend_from_slice(&body);
+            d
+        }
+        fn chain_desc(name: &str, pk: &[u8]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u32.to_be_bytes()); // rollback_index_location
+            body.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            body.extend_from_slice(&(pk.len() as u32).to_be_bytes());
+            body.extend_from_slice(&0u32.to_be_bytes()); // flags
+            body.extend_from_slice(&[0u8; 60]); // reserved
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(pk);
+            while body.len() % 8 != 0 {
+                body.push(0);
+            }
+            let mut d = Vec::new();
+            d.extend_from_slice(&AVB_DESC_TAG_CHAIN_PARTITION.to_be_bytes());
+            d.extend_from_slice(&(body.len() as u64).to_be_bytes());
+            d.extend_from_slice(&body);
+            d
+        }
+
+        const KEY: [u8; 32] = [0xA5; 32];
+        let mut descs = Vec::new();
+        for name in chains {
+            descs.extend_from_slice(&chain_desc(name, &KEY));
+        }
+        for (k, v) in props {
+            descs.extend_from_slice(&prop_desc(k, v));
+        }
+        let aux_size = descs.len() + KEY.len();
+
+        let mut v = vec![0u8; AVB_VBMETA_HEADER_SIZE];
+        v[0..4].copy_from_slice(&AVB_VBMETA_MAGIC[..]);
+        write_u64_be(&mut v, 12, 0);
+        write_u64_be(&mut v, 20, aux_size as u64);
+        write_u64_be(&mut v, 64, descs.len() as u64);
+        write_u64_be(&mut v, 72, KEY.len() as u64);
+        write_u64_be(&mut v, 96, 0);
+        write_u64_be(&mut v, 104, descs.len() as u64);
+        v.extend_from_slice(&descs);
+        v.extend_from_slice(&KEY);
+        v
+    }
+
+    fn wrap_with_footer(payload_prefix: usize, vbmeta: &[u8], pad_tail: usize) -> Vec<u8> {
+        let mut img = vec![0x5Au8; payload_prefix];
+        let off = img.len() as u64;
+        img.extend_from_slice(vbmeta);
+        img.extend(std::iter::repeat(0u8).take(pad_tail));
+        let mut footer = vec![0u8; AVBF_FOOTER_SIZE];
+        footer[0..4].copy_from_slice(&AVBF_MAGIC[..]);
+        footer[4..8].copy_from_slice(&1u32.to_be_bytes());
+        footer[8..12].copy_from_slice(&0u32.to_be_bytes());
+        footer[12..20].copy_from_slice(&(payload_prefix as u64).to_be_bytes());
+        footer[20..28].copy_from_slice(&off.to_be_bytes());
+        footer[28..36].copy_from_slice(&(vbmeta.len() as u64).to_be_bytes());
+        img.extend_from_slice(&footer);
+        img
+    }
+
+    #[test]
+    fn derive_chained_hashes_root_and_footered_siblings_in_order() {
+        use sha2::{Digest, Sha256};
+
+        let root = synth_vbmeta_with_chains(
+            &[
+                ("com.android.build.init_boot.os_version", "17"),
+                ("com.android.build.init_boot.security_patch", "2026-10-01"),
+            ],
+            &["boot", "recovery", "vbmeta_system"],
+        );
+        let boot_vb = synth_vbmeta(&[("com.android.build.boot.os_version", "17")]);
+        let rec_vb = synth_vbmeta(&[("com.android.build.recovery.os_version", "17")]);
+        let sys_vb = synth_vbmeta(&[("com.android.build.system.os_version", "17")]);
+
+        let boot_img = wrap_with_footer(1024, &boot_vb, 64);
+        let rec_img = wrap_with_footer(512, &rec_vb, 0);
+
+        let info = derive_detailed_with_chained(&root, &[&boot_img, &rec_img, &sys_vb]).unwrap();
+        assert_eq!(info.chain_partitions, vec!["boot", "recovery", "vbmeta_system"]);
+
+        let mut expected = Sha256::new();
+        expected.update(&root);
+        expected.update(&boot_vb);
+        expected.update(&rec_vb);
+        expected.update(&sys_vb);
+        let expected_vbh: [u8; 32] = expected.finalize().into();
+
+        assert_eq!(info.profile.vbh, expected_vbh);
+        assert_ne!(info.profile.vbh, derive(&root).unwrap().vbh);
+    }
+
+    #[test]
+    fn extract_vbmeta_blob_handles_footer_and_raw() {
+        let vb = synth_vbmeta(&[("com.android.build.boot.os_version", "16")]);
+        assert_eq!(extract_vbmeta_blob(&vb).unwrap(), &vb[..]);
+
+        let wrapped = wrap_with_footer(256, &vb, 128);
+        assert_eq!(extract_vbmeta_blob(&wrapped).unwrap(), &vb[..]);
     }
 }

@@ -2,27 +2,26 @@
 //!
 //! Replaces `tools/mode2-profile/mode2-profile.c`:
 //!
-//! - `gbl mode2 derive <vbmeta> -o <out.toml>` — port of `mode2-profile derive`.
-//!   Walks the vbmeta header + property descriptors via `avb-parse`,
-//!   derives rot_digest / pubkey_digest / vbh, encodes os_version + spl,
-//!   and writes the TOML with byte-for-byte parity with the Python
-//!   reference (PosixPath comment, 0x.. hex formatting, …).
+//! - `gbl mode2 derive <vbmeta> -o <out.toml> [--images-dir <dir>]` — port of
+//!   `mode2-profile derive`. Extracts the vbmeta blob + any `CHAIN_PARTITION`
+//!   sibling images (`boot.img`, `recovery.img`, `vbmeta_system.img`, ...),
+//!   derives `rot_digest` / `pubkey_digest` / chained `vbh`, encodes
+//!   `os_version` + `spl`, and writes the TOML with byte-for-byte parity with
+//!   the Python reference (`scripts/mode2-profile.py`).
 //! - `gbl mode2 compile <in.toml> -o <out.bin>` — port of `mode2-profile compile`.
 //!   Validates the TOML and writes a 120-byte binary via
 //!   `mode2_profile_core::compile`.
-//! - `gbl mode2 build` — new composite: derive into a temp TOML, then
-//!   compile into a binary. Per spec §3.
-//!
-//! Note: the Python reference (`scripts/mode2-profile.py`, formerly
-//! `tools/mode2-profile/mode2-profile.py`) is preserved as a parity
-//! reference — tests 080/082/091 still consume it.
+//! - `gbl mode2 build <vbmeta> -o <out.bin> [--images-dir <dir>]` — composite:
+//!   derive into an in-memory TOML, then compile into a binary.
 
 use std::path::{Path, PathBuf};
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
-use sha2::{Digest, Sha256};
 
-use super::{slurp, GblError};
+use mode2_profile_core::image_io::{read_vbmeta_blob_from_path, sha256_file, ImageReadError};
+use mode2_profile_core::DeriveError;
+
+use super::GblError;
 
 #[derive(Parser, Debug)]
 #[command(about = "Mode-2 profile derive/compile/build")]
@@ -48,6 +47,14 @@ struct DeriveArgs {
     /// Output TOML path.
     #[arg(short)]
     o: PathBuf,
+    /// Directory containing CHAIN_PARTITION sibling images (defaults to
+    /// the parent directory of <VBMETA>).
+    #[arg(long)]
+    images_dir: Option<PathBuf>,
+    /// Fail instead of falling back to root-only vbh when none of the
+    /// CHAIN_PARTITION sibling images are found.
+    #[arg(long)]
+    require_chain: bool,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -66,15 +73,28 @@ struct BuildArgs {
     /// Output binary path (the intermediate TOML is buffered in memory).
     #[arg(short)]
     o: PathBuf,
+    /// Directory containing CHAIN_PARTITION sibling images (defaults to
+    /// the parent directory of <VBMETA>).
+    #[arg(long)]
+    images_dir: Option<PathBuf>,
+    /// Fail instead of falling back to root-only vbh when none of the
+    /// CHAIN_PARTITION sibling images are found.
+    #[arg(long)]
+    require_chain: bool,
 }
 
 pub fn run(args: Args) -> Result<(), GblError> {
     match args.sub {
-        Sub::Derive(a) => do_derive(&a.vbmeta, &a.o),
+        Sub::Derive(a) => do_derive(
+            &a.vbmeta,
+            &a.o,
+            a.images_dir.as_deref(),
+            a.require_chain,
+        ),
         Sub::Compile(a) => do_compile(&a.toml, &a.o),
         Sub::Build(a) => {
-            // derive → in-memory TOML → compile → write binary.
-            let toml = derive_to_string(&a.vbmeta)?;
+            // derive -> in-memory TOML -> compile -> write binary.
+            let toml = derive_to_string(&a.vbmeta, a.images_dir.as_deref(), a.require_chain)?;
             let bin = mode2_profile_core::compile(&toml).map_err(|e| {
                 GblError::runtime(format!("error: compile: {:?}", e))
             })?;
@@ -100,8 +120,6 @@ fn do_compile(input: &Path, output: &Path) -> Result<(), GblError> {
         ))
     })?;
     let bin = mode2_profile_core::compile(&toml_str).map_err(|e| {
-        // Match the C tool's per-error stderr line shape so anything
-        // that grepped the message keeps working.
         let msg = match e {
             mode2_profile_core::CompileError::MalformedToml(_) => {
                 "error: malformed profile TOML".to_string()
@@ -128,11 +146,6 @@ fn do_compile(input: &Path, output: &Path) -> Result<(), GblError> {
             mode2_profile_core::GBL_M2P_SIZE
         )));
     }
-    // The C tool deletes the output file on write failure. Rust's
-    // fs::write opens with truncate=true; partial writes are rare on
-    // disk-full but we don't bother to clean up (the C tool's `remove`
-    // call only matters if downstream tools try to consume the partial
-    // file — they won't, the output was non-zero exit).
     std::fs::write(output, &bin).map_err(|e| {
         let _ = std::fs::remove_file(output);
         GblError::runtime(format!("error: write failed: {}: {}", output.display(), e))
@@ -141,156 +154,199 @@ fn do_compile(input: &Path, output: &Path) -> Result<(), GblError> {
     Ok(())
 }
 
-/// Build the derived TOML as a String — shared by `gbl mode2 derive` and
-/// `gbl mode2 build`. The exact format mirrors the Python `cmd_derive`
-/// output byte-for-byte (PosixPath comment, hex literals without leading
-/// zeros, …) and the C tool's `derive_main`.
-fn derive_to_string(vbmeta_path: &Path) -> Result<String, GblError> {
-    let img = slurp(vbmeta_path)?;
-    if img.len() < avb_parse::VBMETA_HEADER_SIZE {
-        return Err(GblError::runtime(format!(
-            "error: {}: too small to be a vbmeta image",
-            vbmeta_path.display()
-        )));
-    }
-    let vbm = avb_parse::parse_vbmeta(&img).map_err(|e| match e {
-        avb_parse::AvbError::NotFound => GblError::runtime(format!(
-            "error: {}: not a vbmeta image (bad magic)",
-            vbmeta_path.display()
-        )),
-        _ => GblError::runtime(format!(
-            "error: {}: malformed vbmeta header",
-            vbmeta_path.display()
-        )),
-    })?;
-
-    if vbm.header.public_key_size == 0 {
-        return Err(GblError::runtime(format!(
-            "error: {}: vbmeta has no public key (unsigned?)",
-            vbmeta_path.display()
-        )));
-    }
-    let pubkey = vbm.public_key().ok_or_else(|| {
-        GblError::runtime(format!(
-            "error: {}: public key extends past aux block",
-            vbmeta_path.display()
-        ))
-    })?;
-
-    // rot_digest = SHA256(pubkey || 0x00)
-    let mut h = Sha256::new();
-    h.update(pubkey);
-    h.update([0u8]);
-    let rot_digest: [u8; 32] = h.finalize().into();
-
-    // pubkey_digest = SHA256(pubkey)
-    let pubkey_digest: [u8; 32] = Sha256::digest(pubkey).into();
-
-    // vbh = SHA256(image[0 .. 256 + auth + aux])
-    let auth = vbm.header.authentication_data_block_size;
-    let aux = vbm.header.auxiliary_data_block_size;
-    let vbmeta_size =
-        (avb_parse::VBMETA_HEADER_SIZE as u64) + auth + aux;
-    let vbh: [u8; 32] = Sha256::digest(&img[..vbmeta_size as usize]).into();
-
-    // sha256 of the whole file (for the provenance comment).
-    let src_sha = Sha256::digest(&img);
-    let src_sha_hex = hex64(&src_sha);
-
-    // Walk descriptors for the two property strings we care about.
-    // The classic boot.* keys are preferred; GKI-era vbmetas (e.g. Xiaomi
-    // sm8850) may carry only the init_boot.* equivalents, so those fill in
-    // when boot.* is absent. Mirrors crates/mode2-profile-core derive()
-    // and scripts/mode2-profile.py cmd_derive().
-    let mut os_boot: Option<String> = None;
-    let mut os_init_boot: Option<String> = None;
-    let mut spl_boot: Option<String> = None;
-    let mut spl_init_boot: Option<String> = None;
-    for d in vbm.descriptors().flatten() {
-        if let avb_parse::Descriptor::Property { bytes } = d {
-            // Property body: at offset +16 of the raw bytes,
-            //   u64 BE key_size, u64 BE val_size, then key '\0' val '\0'.
-            if bytes.len() < 32 {
-                continue;
-            }
-            let klen = u64::from_be_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19],
-                bytes[20], bytes[21], bytes[22], bytes[23],
-            ]) as usize;
-            let vlen = u64::from_be_bytes([
-                bytes[24], bytes[25], bytes[26], bytes[27],
-                bytes[28], bytes[29], bytes[30], bytes[31],
-            ]) as usize;
-            let body_off = 32usize;
-            if body_off + klen + 1 + vlen + 1 > bytes.len() {
-                continue;
-            }
-            let key = &bytes[body_off..body_off + klen];
-            let val = &bytes[body_off + klen + 1..body_off + klen + 1 + vlen];
-            let val = || std::str::from_utf8(val).ok().map(|s| s.to_string());
-            if key == b"com.android.build.boot.os_version" {
-                os_boot = val();
-            } else if key == b"com.android.build.boot.security_patch" {
-                spl_boot = val();
-            } else if key == b"com.android.build.init_boot.os_version" {
-                os_init_boot = val();
-            } else if key == b"com.android.build.init_boot.security_patch" {
-                spl_init_boot = val();
-            }
+fn map_derive_error(path: &Path, err: DeriveError) -> GblError {
+    let msg = match err {
+        DeriveError::TooSmall => {
+            format!("error: {}: too small to be a vbmeta image", path.display())
         }
-    }
-    let os_ver_str = os_boot.or(os_init_boot).ok_or_else(|| {
-        GblError::runtime(
+        DeriveError::BadMagic => {
+            format!("error: {}: not a vbmeta image (bad magic)", path.display())
+        }
+        DeriveError::MalformedHeader => {
+            format!("error: {}: malformed vbmeta header", path.display())
+        }
+        DeriveError::NoPublicKey => {
+            format!("error: {}: vbmeta has no public key (unsigned?)", path.display())
+        }
+        DeriveError::PublicKeyPastAux => {
+            format!("error: {}: public key extends past aux block", path.display())
+        }
+        DeriveError::DescriptorsPastAux => {
+            format!("error: {}: descriptors extend past aux block", path.display())
+        }
+        DeriveError::NoOsVersionProperty => {
             "error: vbmeta has no com.android.build.boot.os_version \
              (or init_boot.os_version) property"
-                .to_string(),
-        )
-    })?;
-    let spl_str = spl_boot.or(spl_init_boot).ok_or_else(|| {
-        GblError::runtime(
+                .to_string()
+        }
+        DeriveError::NoSecurityPatchProperty => {
             "error: vbmeta has no com.android.build.boot.security_patch \
              (or init_boot.security_patch) property"
-                .to_string(),
-        )
+                .to_string()
+        }
+        DeriveError::OsVersionOutOfRange => {
+            format!("error: {}: OS version component exceeds bit limit", path.display())
+        }
+        DeriveError::SplOutOfRange => {
+            format!("error: {}: SPL out of range", path.display())
+        }
+        DeriveError::SplMalformed => {
+            format!("error: {}: unrecognized security patch (expected YYYY-MM-DD)", path.display())
+        }
+    };
+    GblError::runtime(msg)
+}
+
+fn read_vbmeta_for_cli(path: &Path) -> Result<Vec<u8>, GblError> {
+    read_vbmeta_blob_from_path(path).map_err(|e| match e {
+        ImageReadError::Io(io_err) => {
+            GblError::runtime(format!("error: cannot open {}: {}", path.display(), io_err))
+        }
+        ImageReadError::InvalidSparse(msg) => {
+            GblError::runtime(format!("error: {}: invalid sparse image: {}", path.display(), msg))
+        }
+        ImageReadError::Derive(de) => map_derive_error(path, de),
+    })
+}
+
+fn resolve_sibling_image(search_dir: &Path, part_name: &str, ext: Option<&str>) -> PathBuf {
+    if let Some(ext) = ext.filter(|s| !s.is_empty()) {
+        return search_dir.join(format!("{part_name}.{ext}"));
+    }
+    let plain = search_dir.join(part_name);
+    if plain.is_file() {
+        return plain;
+    }
+    search_dir.join(format!("{part_name}.img"))
+}
+
+/// Build the derived TOML as a String — shared by `gbl mode2 derive` and
+/// `gbl mode2 build`. The exact format mirrors the Python `cmd_derive`
+/// output byte-for-byte.
+fn derive_to_string(
+    vbmeta_path: &Path,
+    images_dir: Option<&Path>,
+    require_chain: bool,
+) -> Result<String, GblError> {
+    if let Some(dir) = images_dir {
+        if !dir.is_dir() {
+            return Err(GblError::runtime(format!(
+                "error: --images-dir is not a directory: {}",
+                dir.display()
+            )));
+        }
+    }
+
+    let root_blob = read_vbmeta_for_cli(vbmeta_path)?;
+    let chain_parts = mode2_profile_core::chain_partition_names(&root_blob)
+        .map_err(|e| map_derive_error(vbmeta_path, e))?;
+
+    let search_dir = match images_dir {
+        Some(d) => d,
+        None => match vbmeta_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        },
+    };
+    let ext = vbmeta_path.extension().and_then(|e| e.to_str());
+
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut missing: Vec<(String, PathBuf)> = Vec::new();
+    for part in &chain_parts {
+        let cand = resolve_sibling_image(search_dir, part, ext);
+        if cand.is_file() {
+            found.push((part.clone(), cand));
+        } else {
+            missing.push((part.clone(), cand));
+        }
+    }
+
+    let mut chained_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut chained_names: Vec<String> = Vec::new();
+    if !chain_parts.is_empty() {
+        if missing.is_empty() {
+            for (name, path) in &found {
+                chained_blobs.push(read_vbmeta_for_cli(path)?);
+                chained_names.push(name.clone());
+            }
+        } else if !found.is_empty() || images_dir.is_some() || require_chain {
+            let missing_list: Vec<String> = missing
+                .iter()
+                .map(|(_, p)| p.display().to_string())
+                .collect();
+            return Err(GblError::runtime(format!(
+                "error: vbmeta chains [{}] in {}, missing sibling image(s): {}",
+                chain_parts.join(", "),
+                search_dir.display(),
+                missing_list.join(", "),
+            )));
+        } else {
+            eprintln!(
+                "warning: vbmeta defines chain partitions ({}) but none were found in {}; \
+                 vbh covers root vbmeta only (RKP will report vbmeta_digest: NOT_APPROVED on \
+                 chained AVB devices — pass --images-dir or keep sibling images alongside vbmeta)",
+                chain_parts.join(", "),
+                search_dir.display(),
+            );
+        }
+    }
+
+    let chained_slices: Vec<&[u8]> = chained_blobs.iter().map(|v| v.as_slice()).collect();
+    let info = mode2_profile_core::derive_detailed_with_chained(&root_blob, &chained_slices)
+        .map_err(|e| map_derive_error(vbmeta_path, e))?;
+
+    let src_sha = sha256_file(vbmeta_path).map_err(|e| {
+        GblError::runtime(format!(
+            "error: cannot read {}: {}",
+            vbmeta_path.display(),
+            e
+        ))
     })?;
+    let src_sha_hex = hex64(&src_sha);
 
-    let os_ver_encoded = encode_os_version(&os_ver_str)?;
-    let spl_encoded = encode_spl(&spl_str)?;
+    let rot_hex = hex64(&info.profile.rot_digest);
+    let pk_hex = hex64(&info.profile.pubkey_digest);
+    let vbh_hex = hex64(&info.profile.vbh);
 
-    let rot_hex = hex64(&rot_digest);
-    let pk_hex = hex64(&pubkey_digest);
-    let vbh_hex = hex64(&vbh);
-
-    // Use the path string as provided — Python's repr(Path(x)) renders as
-    // `PosixPath('x')` on Linux. The C tool prints argv[2] verbatim
-    // inside the PosixPath() wrapper, so this matches.
     let vbmeta_str = vbmeta_path.to_string_lossy();
+    let chained_line = if chained_names.is_empty() {
+        String::new()
+    } else {
+        format!("# chained: {}\n", chained_names.join(", "))
+    };
 
     let out = format!(
         "# generated by mode2-profile derive\n\
          # source: PosixPath('{vbmeta_str}')\n\
          # sha256: {src_sha_hex}\n\
-         # os_version: '{os_ver_str}' -> 0x{os_ver_encoded:x}   spl: '{spl_str}' -> 0x{spl_encoded:x}\n\
+         {chained_line}\
+         # os_version: '{}' -> 0x{:x}   spl: '{}' -> 0x{:x}\n\
          version        = 1\n\
          is_unlocked    = 0\n\
          color          = 0\n\
-         system_version = 0x{os_ver_encoded:x}\n\
-         system_spl     = 0x{spl_encoded:x}\n\
+         system_version = 0x{:x}\n\
+         system_spl     = 0x{:x}\n\
          rot_digest     = \"{rot_hex}\"\n\
          pubkey_digest  = \"{pk_hex}\"\n\
-         vbh            = \"{vbh_hex}\"\n"
+         vbh            = \"{vbh_hex}\"\n",
+        info.os_version,
+        info.profile.system_version,
+        info.security_patch,
+        info.profile.system_spl,
+        info.profile.system_version,
+        info.profile.system_spl,
     );
 
     Ok(out)
 }
 
-fn do_derive(vbmeta_path: &Path, out_path: &Path) -> Result<(), GblError> {
-    // Re-implements derive_to_string but with the C tool's exact stdout
-    // ordering: "wrote <out>\n" first, then the digest block. We can't
-    // easily refactor derive_to_string to return BOTH the TOML and the
-    // commentary fields without duplicating most of its body, so just
-    // re-derive here, printing in the right order.
-    let toml = derive_to_string(vbmeta_path)?;
+fn do_derive(
+    vbmeta_path: &Path,
+    out_path: &Path,
+    images_dir: Option<&Path>,
+    require_chain: bool,
+) -> Result<(), GblError> {
+    let toml = derive_to_string(vbmeta_path, images_dir, require_chain)?;
     std::fs::write(out_path, &toml).map_err(|e| {
         let _ = std::fs::remove_file(out_path);
         GblError::runtime(format!(
@@ -304,20 +360,19 @@ fn do_derive(vbmeta_path: &Path, out_path: &Path) -> Result<(), GblError> {
     Ok(())
 }
 
-/// Parse our own generated TOML's commentary back out and emit the
-/// post-write digest block to stdout — matches mode2-profile derive's
-/// trailing commentary block byte-for-byte without re-running the AVB
-/// walk twice.
+/// Emit the post-write digest block to stdout — matches mode2-profile derive's
+/// trailing commentary block byte-for-byte.
 fn print_derive_commentary(toml: &str) {
     let mut rot_hex = "";
     let mut pk_hex = "";
     let mut vbh_hex = "";
+    let mut chained_line = String::new();
     let mut os_line = String::new();
     let mut spl_line = String::new();
     for line in toml.lines() {
-        if let Some(s) = line.strip_prefix("# os_version: ") {
-            // Expected shape: 'V' -> 0xH   spl: 'S' -> 0xS
-            // Re-emit verbatim in the two stdout lines.
+        if let Some(s) = line.strip_prefix("# chained: ") {
+            chained_line = format!("  chained       = {}", s);
+        } else if let Some(s) = line.strip_prefix("# os_version: ") {
             if let Some((osv, spl)) = s.split_once("   spl: ") {
                 os_line = format!("  os_version    = {}", osv);
                 spl_line = format!("  spl           = {}", spl);
@@ -339,6 +394,9 @@ fn print_derive_commentary(toml: &str) {
     println!("  rot_digest    = {rot_hex}");
     println!("  pubkey_digest = {pk_hex}");
     println!("  vbh           = {vbh_hex}");
+    if !chained_line.is_empty() {
+        println!("{chained_line}");
+    }
     if !os_line.is_empty() {
         println!("{os_line}");
     }
@@ -357,68 +415,3 @@ fn hex64(d: &[u8]) -> String {
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
-
-/// Mirror the C tool's `sscanf("%d.%d.%d", ...)` parse with the same
-/// "missing component = 0" semantics + per-field range checks.
-fn encode_os_version(s: &str) -> Result<u64, GblError> {
-    let parts: Vec<&str> = s.split('.').collect();
-    let major: i64 = parts.first().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let minor: i64 = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(0);
-    let sub: i64 = parts.get(2).and_then(|p| p.parse().ok()).unwrap_or(0);
-    if !(0..=0x7F).contains(&minor) {
-        return Err(GblError::runtime(format!(
-            "error: OS version minor {minor} exceeds 7-bit limit"
-        )));
-    }
-    if !(0..=0x7F).contains(&sub) {
-        return Err(GblError::runtime(format!(
-            "error: OS version sub {sub} exceeds 7-bit limit"
-        )));
-    }
-    if !(0..=0x3FFFF).contains(&major) {
-        return Err(GblError::runtime(format!(
-            "error: OS version major {major} exceeds 18-bit limit"
-        )));
-    }
-    Ok(((major as u64) << 14) | ((minor as u64) << 7) | (sub as u64))
-}
-
-fn encode_spl(s: &str) -> Result<u64, GblError> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() < 3 {
-        return Err(GblError::runtime(format!(
-            "error: unrecognized security patch {s} (expected YYYY-MM-DD)"
-        )));
-    }
-    let year: i64 = parts[0].parse().map_err(|_| {
-        GblError::runtime(format!(
-            "error: unrecognized security patch {s} (expected YYYY-MM-DD)"
-        ))
-    })?;
-    let month: i64 = parts[1].parse().map_err(|_| {
-        GblError::runtime(format!(
-            "error: unrecognized security patch {s} (expected YYYY-MM-DD)"
-        ))
-    })?;
-    let day: i64 = parts[2].parse().map_err(|_| {
-        GblError::runtime(format!(
-            "error: unrecognized security patch {s} (expected YYYY-MM-DD)"
-        ))
-    })?;
-    if !(2000..=2127).contains(&year) {
-        return Err(GblError::runtime(format!(
-            "error: SPL year {year} out of range (2000-2127)"
-        )));
-    }
-    if !(1..=12).contains(&month) {
-        return Err(GblError::runtime(format!(
-            "error: SPL month {month} out of range (1-12)"
-        )));
-    }
-    if !(1..=31).contains(&day) {
-        return Err(GblError::runtime(format!(
-            "error: SPL day {day} out of range (1-31)"
-        )));
-    }
-    Ok(((day as u64) << 11) | (((year - 2000) as u64) << 4) | (month as u64))
-}

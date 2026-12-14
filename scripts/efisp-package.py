@@ -87,12 +87,14 @@ def _resolve_tool(name: str, override) -> str:
 
 
 def run(argv, label):
-    """Run a tool; abort with its output on failure."""
+    """Run a tool; forward stderr warnings and abort with output on failure."""
     res = subprocess.run(argv, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
         sys.stderr.write(res.stderr)
         die(f"{label} failed (exit {res.returncode})")
+    if res.stderr:
+        sys.stderr.write(res.stderr)
 
 
 def main():
@@ -106,6 +108,9 @@ def main():
     ap.add_argument("--mode", choices=("0", "1", "2"))
     ap.add_argument("--efi", help="base mode-N.efi")
     ap.add_argument("--stock-vbmeta", help="stock vbmeta image (mode 2 only)")
+    ap.add_argument("--images-dir",
+                    help="directory containing CHAIN_PARTITION sibling images "
+                         "for mode 2 (defaults to directory of --stock-vbmeta)")
     ap.add_argument("--oem", help="OEM id for abl-patcher --oem "
                                   "(allowed for any --mode)")
     ap.add_argument("--out", help="output path "
@@ -146,8 +151,12 @@ def main():
             die("--mode 2 requires --stock-vbmeta")
         if not os.path.isfile(args.stock_vbmeta):
             die(f"input not found: {args.stock_vbmeta}")
+        if args.images_dir and not os.path.isdir(args.images_dir):
+            die(f"directory not found: {args.images_dir}")
     elif args.stock_vbmeta:
         die("--stock-vbmeta is only valid for --mode 2")
+    elif args.images_dir:
+        die("--images-dir is only valid for --mode 2")
     # --oem is allowed for any mode; abl-patcher always applies abl_permissive.
 
     gbl_bin = _resolve_tool("gbl", args.bin_dir)
@@ -189,8 +198,10 @@ def main():
         if args.mode == "2":
             toml = os.path.join(tmp, "profile.toml")
             pbin = os.path.join(tmp, "profile.bin")
-            run([gbl_bin, "mode2", "derive", args.stock_vbmeta, "-o", toml],
-                "gbl mode2 derive")
+            derive_argv = [gbl_bin, "mode2", "derive", args.stock_vbmeta, "-o", toml]
+            if args.images_dir:
+                derive_argv += ["--images-dir", args.images_dir]
+            run(derive_argv, "gbl mode2 derive")
             run([gbl_bin, "mode2", "compile", toml, "-o", pbin],
                 "gbl mode2 compile")
             pack_extra = ["--mode2-profile", pbin]
