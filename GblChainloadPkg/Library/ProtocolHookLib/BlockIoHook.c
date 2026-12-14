@@ -358,30 +358,43 @@ InstallBlockIoHook (VOID)
         continue;
       }
 
-      Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid,
-                                    (VOID **)&BlockIo);
-      if (EFI_ERROR (Status) || BlockIo == NULL) {
-        continue;
-      }
+      {
+        BOOLEAN IsEfisp = PartitionNameMatches (PartEntry->PartitionName, L"efisp");
+#if (GBL_VERBOSE == 0)
+        /* Non-verbose builds only need efisp (recursion guard) and
+           oplusreserve1/opporeserve1 (write swallow). Skipping the remaining
+           ~165 GPT partitions eliminates O(N) lookup overhead on kernel/ramdisk
+           ReadBlocks calls. */
+        if (!IsReserve && !IsEfisp) {
+          continue;
+        }
+#endif
 
-      if (BlockIo->ReadBlocks == HookedReadBlocks ||
-          BlockIo->WriteBlocks == HookedWriteBlocks) {
-        continue;
-      }
+        Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid,
+                                      (VOID **)&BlockIo);
+        if (EFI_ERROR (Status) || BlockIo == NULL) {
+          continue;
+        }
 
-      if (gBlockIoRecordCount >= BLOCK_IO_HOOK_MAX_RECORDS) {
-        DEBUG ((DEBUG_WARN, "BlockIoHook: record table full at %u entries\n",
-                (UINT32)gBlockIoRecordCount));
-        break;
-      }
+        if (BlockIo->ReadBlocks == HookedReadBlocks ||
+            BlockIo->WriteBlocks == HookedWriteBlocks) {
+          continue;
+        }
 
-      gBlockIoRecords[gBlockIoRecordCount].BlockIo              = BlockIo;
-      gBlockIoRecords[gBlockIoRecordCount].OriginalReadBlocks   = BlockIo->ReadBlocks;
-      gBlockIoRecords[gBlockIoRecordCount].OriginalWriteBlocks  = BlockIo->WriteBlocks;
-      gBlockIoRecords[gBlockIoRecordCount].LastBlockAtInstall   = (BlockIo->Media != NULL) ? BlockIo->Media->LastBlock : 0;
-      gBlockIoRecords[gBlockIoRecordCount].BlockSizeAtInstall   = (BlockIo->Media != NULL) ? BlockIo->Media->BlockSize : 0;
-      gBlockIoRecords[gBlockIoRecordCount].IsOplusReserve1      = IsReserve;
-      gBlockIoRecords[gBlockIoRecordCount].IsEfisp              = PartitionNameMatches (PartEntry->PartitionName, L"efisp");
+        if (gBlockIoRecordCount >= BLOCK_IO_HOOK_MAX_RECORDS) {
+          DEBUG ((DEBUG_WARN, "BlockIoHook: record table full at %u entries\n",
+                  (UINT32)gBlockIoRecordCount));
+          break;
+        }
+
+        gBlockIoRecords[gBlockIoRecordCount].BlockIo              = BlockIo;
+        gBlockIoRecords[gBlockIoRecordCount].OriginalReadBlocks   = BlockIo->ReadBlocks;
+        gBlockIoRecords[gBlockIoRecordCount].OriginalWriteBlocks  = BlockIo->WriteBlocks;
+        gBlockIoRecords[gBlockIoRecordCount].LastBlockAtInstall   = (BlockIo->Media != NULL) ? BlockIo->Media->LastBlock : 0;
+        gBlockIoRecords[gBlockIoRecordCount].BlockSizeAtInstall   = (BlockIo->Media != NULL) ? BlockIo->Media->BlockSize : 0;
+        gBlockIoRecords[gBlockIoRecordCount].IsOplusReserve1      = IsReserve;
+        gBlockIoRecords[gBlockIoRecordCount].IsEfisp              = IsEfisp;
+      }
       gBlockIoRecords[gBlockIoRecordCount].Active               = TRUE;
       CopyPartitionName36 (gBlockIoRecords[gBlockIoRecordCount].PartitionName,
                            gBlockIoRecords[gBlockIoRecordCount].PartitionNameAscii,
