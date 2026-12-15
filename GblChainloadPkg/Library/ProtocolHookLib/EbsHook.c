@@ -32,6 +32,7 @@
 STATIC EFI_EXIT_BOOT_SERVICES  gOrigExitBootServices = NULL;
 STATIC BOOLEAN                 gEbsHooked            = FALSE;
 STATIC BOOLEAN                 gBootconfigRewritten  = FALSE;
+STATIC UINT64                  gKernelBase           = 0;
 STATIC UINT64                  gKernelEndAddr        = 0;
 STATIC UINTN                   gScanLen              = 0;
 
@@ -62,12 +63,27 @@ HookedExitBootServices (
       gKernelEndAddr > (UINT64)gScanLen &&
       gScanLen > 0) {
     UINT8    *ScanBase;
+    UINT8    *FdtBase;
+    UINTN     FdtLen;
+    UINT8    *FdtPropPtr;
     BOOLEAN   Rewrote;
 
-    ScanBase = (UINT8 *)(UINTN)(gKernelEndAddr - (UINT64)gScanLen);
-    Rewrote  = ProfileOverlay_RewriteBootconfig (ScanBase, gScanLen);
+    ScanBase   = (UINT8 *)(UINTN)(gKernelEndAddr - (UINT64)gScanLen);
+    FdtBase    = (gKernelBase > 0 && (UINT64)(UINTN)ScanBase > gKernelBase)
+                   ? (UINT8 *)(UINTN)gKernelBase
+                   : NULL;
+    FdtLen     = (FdtBase != NULL)
+                   ? (UINTN)((UINT64)(UINTN)ScanBase - gKernelBase)
+                   : 0;
+    FdtPropPtr = NULL;
+    Rewrote    = ProfileOverlay_RewriteBootconfig (
+                   ScanBase, gScanLen, (UINT64)(UINTN)ScanBase,
+                   FdtBase, FdtLen, &FdtPropPtr);
     if (Rewrote) {
       WriteBackDataCacheRange (ScanBase, gScanLen);
+      if (FdtPropPtr != NULL) {
+        WriteBackDataCacheRange (FdtPropPtr, 8);
+      }
     }
     gBootconfigRewritten = TRUE;
   }
@@ -122,6 +138,7 @@ InstallEbsHook (VOID)
     return EFI_NOT_FOUND;
   }
 
+  gKernelBase          = KernelBase;
   gKernelEndAddr       = KernelBase + KernelSize;
   gScanLen             = (KernelSize < (UINT64)GBL_BOOTCONFIG_SCAN_WINDOW)
                            ? (UINTN)KernelSize
@@ -155,6 +172,7 @@ UninstallEbsHook (VOID)
   gOrigExitBootServices = NULL;
   gEbsHooked            = FALSE;
   gBootconfigRewritten  = FALSE;
+  gKernelBase           = 0;
   gKernelEndAddr        = 0;
   gScanLen              = 0;
   gBS->RestoreTPL (OldTpl);

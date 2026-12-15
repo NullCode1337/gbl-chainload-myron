@@ -76,10 +76,35 @@ int main(int argc, char **argv) {
         free(bb);
         return 0;
     }
+    if (argc >= 6 && strcmp(argv[1], "update-bootconfig") == 0) {
+        size_t pn, bn, fn;
+        unsigned char *pb = slurp(argv[2], &pn);
+        unsigned char *bb = slurp(argv[3], &bn);
+        unsigned char *fb = slurp(argv[4], &fn);
+        uint64_t phys = (uint64_t)strtoull(argv[5], NULL, 16);
+        struct gbl_mode2_profile prof;
+        if (gbl_mode2_profile_parse(pb, pn, &prof) != GBL_M2P_OK) {
+            printf("rewrote=0 fdt_bumped=0\n");
+            free(pb); free(bb); free(fb);
+            return 0;
+        }
+        uint8_t *prop = NULL;
+        int r = gbl_profile_update_bootconfig(bb, bn, &prof, phys, fb, fn, &prop);
+        printf("rewrote=%d fdt_bumped=%d\n", r, prop != NULL ? 1 : 0);
+        for (size_t i = 0; i < bn; i++) printf("%02x", bb[i]);
+        printf("\n");
+        for (size_t i = 0; i < fn; i++) printf("%02x", fb[i]);
+        printf("\n");
+        free(pb);
+        free(bb);
+        free(fb);
+        return 0;
+    }
     fprintf(stderr,
             "usage: mode2_harness profile-parse <file>\n"
             "       mode2_harness rewrite <cmd-hex> <profile-file> <buf-file>\n"
             "       mode2_harness rewrite-spss <profile-file> <buf-file>\n"
-            "       mode2_harness rewrite-bootconfig <profile-file> <buf-file>\n");
+            "       mode2_harness rewrite-bootconfig <profile-file> <buf-file>\n"
+            "       mode2_harness update-bootconfig <profile-file> <bc-file> <fdt-file> <phys-hex>\n");
     return 2;
 }

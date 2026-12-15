@@ -8,13 +8,17 @@
 # include <stddef.h>
 #else
 # include <Uefi.h>
-# ifndef GBL_COMPAT_TYPES_DEFINED
-#  define GBL_COMPAT_TYPES_DEFINED
-   typedef UINT8  uint8_t;
-   typedef UINT16 uint16_t;
-   typedef UINT32 uint32_t;
-   typedef INT32  int32_t;
-# endif
+#ifndef GBL_COMPAT_TYPES_DEFINED
+# define GBL_COMPAT_TYPES_DEFINED
+  typedef UINT8  uint8_t;
+  typedef UINT16 uint16_t;
+  typedef UINT32 uint32_t;
+  typedef INT32  int32_t;
+#endif
+#ifndef GBL_COMPAT_UINT64_DEFINED
+# define GBL_COMPAT_UINT64_DEFINED
+  typedef UINT64 uint64_t;
+#endif
 # ifndef _SIZE_T
 #  define _SIZE_T
    typedef __SIZE_TYPE__ size_t;
@@ -60,5 +64,22 @@ int gbl_profile_rewrite_spss(uint8_t *info, uint32_t info_len,
    0 otherwise. Safe on NULL/short/corrupt buffers. */
 int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
                                    const struct gbl_mode2_profile *p);
+
+/* Extended bootconfig update for EbsHook: rewrites in place when
+   `androidboot.vbmeta.digest=<64hex>` is present; when absent (e.g. when
+   vbmeta sets VERIFICATION_DISABLED so libavb skips androidboot.* args)
+   and `fdt_search_base`/`fdt_search_len` contains an FDT whose
+   `/chosen/linux,initrd-end` matches `buf_phys_base + trailer_end_off`,
+   appends `androidboot.vbmeta.digest=<64hex>\n` inside existing slack,
+   updates the trailer size/checksum, and bumps `linux,initrd-end` in
+   place (`*out_fdt_prop` receives its 8-byte pointer, or NULL on in-place
+   rewrite). Returns 1 if updated, 0 otherwise without mutating either
+   buffer on failure. */
+int gbl_profile_update_bootconfig(uint8_t *buf, size_t len,
+                                  const struct gbl_mode2_profile *p,
+                                  uint64_t buf_phys_base,
+                                  uint8_t *fdt_search_base,
+                                  size_t fdt_search_len,
+                                  uint8_t **out_fdt_prop);
 
 #endif

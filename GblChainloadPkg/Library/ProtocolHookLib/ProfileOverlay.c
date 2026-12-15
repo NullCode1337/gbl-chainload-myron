@@ -45,7 +45,18 @@ ProfileOverlay_RewriteSpss (IN OUT VOID *Info, IN UINT32 InfoLen) {
 }
 
 BOOLEAN EFIAPI
-ProfileOverlay_RewriteBootconfig (IN OUT UINT8 *ScanBuf, IN UINTN ScanLen) {
+ProfileOverlay_RewriteBootconfig (IN OUT UINT8   *ScanBuf,
+                                  IN     UINTN    ScanLen,
+                                  IN     UINT64   ScanPhysBase,
+                                  IN OUT UINT8   *FdtSearchBase,
+                                  IN     UINTN    FdtSearchLen,
+                                  OUT    UINT8  **OutFdtProp) {
+  if (OutFdtProp != NULL) {
+    *OutFdtProp = NULL;
+  }
   if (!gMode2HasProfile || ScanBuf == NULL || ScanLen == 0) return FALSE;
-  return gbl_profile_rewrite_bootconfig (ScanBuf, (size_t)ScanLen, &gMode2Profile) != 0;
+  return gbl_profile_update_bootconfig (ScanBuf, (size_t)ScanLen, &gMode2Profile,
+                                        (uint64_t)ScanPhysBase,
+                                        FdtSearchBase, (size_t)FdtSearchLen,
+                                        OutFdtProp) != 0;
 }

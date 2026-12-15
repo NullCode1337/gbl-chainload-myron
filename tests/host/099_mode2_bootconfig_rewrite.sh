@@ -123,5 +123,83 @@ assert chk6 == (sum(bc6_out) & 0xffffffff)
 assert expected_vbh.encode() in bc6_out
 assert orig_digest.encode() not in bc6_out
 
+def build_fdt(initrd_start: int, initrd_end: int) -> bytes:
+    strings = b"linux,initrd-start\x00linux,initrd-end\x00model\x00"
+    def pad4(b: bytes) -> bytes:
+        return b + b"\x00" * ((-len(b)) % 4)
+    def prop(name: str, val: bytes) -> bytes:
+        noff = strings.index(name.encode() + b"\x00")
+        return struct.pack(">III", 3, len(val), noff) + pad4(val)
+    dt_struct = b"".join([
+        struct.pack(">I", 1) + pad4(b"\x00"),              # root BEGIN_NODE ("")
+        prop("model", b"myron\x00"),
+        struct.pack(">I", 1) + pad4(b"chosen\x00"),         # chosen BEGIN_NODE
+        prop("linux,initrd-start", struct.pack(">Q", initrd_start)),
+        prop("linux,initrd-end", struct.pack(">Q", initrd_end)),
+        struct.pack(">I", 2),                               # chosen END_NODE
+        struct.pack(">I", 2),                               # root END_NODE
+        struct.pack(">I", 9),                               # FDT_END
+    ])
+    off_struct = 40
+    off_strings = off_struct + len(dt_struct)
+    totalsize = off_strings + len(strings)
+    hdr = struct.pack(
+        ">IIIIIIIIII",
+        0xd00dfeed, totalsize, off_struct, off_strings,
+        40, 17, 16, 0, len(strings), len(dt_struct),
+    )
+    return hdr + dt_struct + strings
+
+def run_update(bc_buf: bytes, fdt_buf: bytes, phys_base: int, tag: str):
+    bp = out_dir / f"{tag}_bc.bin"
+    fp = out_dir / f"{tag}_fdt.bin"
+    bp.write_bytes(bc_buf)
+    fp.write_bytes(fdt_buf)
+    res = subprocess.run(
+        [harness, "update-bootconfig", prof_path, str(bp), str(fp), hex(phys_base)],
+        check=True, capture_output=True, text=True,
+    )
+    lines = res.stdout.strip().splitlines()
+    hdr = dict(tok.split("=") for tok in lines[0].split())
+    return int(hdr["rewrote"]), int(hdr["fdt_bumped"]), bytes.fromhex(lines[1]), bytes.fromhex(lines[2])
+
+# 7. Missing vbmeta (VERIFICATION_DISABLED): append digest + bump FDT /chosen/linux,initrd-end
+phys_base7 = 0xD7600000
+bc7_text = (
+    b"androidboot.hardware=qcom\n"
+    b"androidboot.vendor.qspa=true\n"
+    b"\nandroidboot.serialno=123456\n\x00"
+)
+prefix7 = 4099  # unaligned BootconfigStartAddr
+pad7 = (-(prefix7 + len(bc7_text))) % 4
+bc7 = bc7_text + b"\x00" * pad7
+trailer7 = struct.pack("<II", len(bc7), sum(bc7) & 0xffffffff) + b"#BOOTCONFIG\n"
+slack7 = 512
+reg7 = (b"\xaa" * prefix7) + bc7 + trailer7 + (b"\x00" * slack7)
+old_end7 = phys_base7 + prefix7 + len(bc7) + len(trailer7)
+# Place a false 0xd00dfeed magic page earlier and real FDT at page offset 4096
+fdt7_real = build_fdt(phys_base7, old_end7)
+fdt_region7 = b"\xd0\x0d\xfe\xed" + b"\x00" * (4096 - 4) + fdt7_real + b"\x00" * 256
+rw7, bumped7, bc7_out_buf, fdt7_out_buf = run_update(reg7, fdt_region7, phys_base7, "case7")
+assert rw7 == 1 and bumped7 == 1, f"expected rw=1 bumped=1, got {rw7}/{bumped7}"
+m7 = bc7_out_buf.rfind(b"#BOOTCONFIG\n")
+sz7, chk7 = struct.unpack("<II", bc7_out_buf[m7 - 8:m7])
+bc7_body = bc7_out_buf[m7 - 8 - sz7:m7 - 8]
+assert chk7 == (sum(bc7_body) & 0xffffffff), "appended bootconfig checksum mismatch"
+text7 = bc7_body.split(b"\x00", 1)[0]
+assert f"androidboot.vbmeta.digest={expected_vbh}".encode() in text7, text7
+delta7 = (phys_base7 + m7 + 12) - old_end7
+assert (delta7 & 3) == 0 and delta7 > 0
+new_end_in_fdt = struct.unpack(">Q", fdt7_out_buf[4096 + fdt7_real.index(struct.pack(">Q", old_end7)):][:8])[0]
+assert new_end_in_fdt == old_end7 + delta7
+
+# 8. Missing vbmeta with wrong linux,initrd-end or insufficient slack must NOT mutate
+fdt_wrong = b"\x00" * 4096 + build_fdt(phys_base7, old_end7 ^ 0x1000)
+rw8a, bumped8a, bc8a, fdt8a = run_update(reg7, fdt_wrong, phys_base7, "case8a")
+assert rw8a == 0 and bumped8a == 0 and bc8a == reg7 and fdt8a == fdt_wrong
+reg8_tight = (b"\xaa" * prefix7) + bc7 + trailer7 + (b"\x00" * 16)
+rw8b, bumped8b, bc8b, fdt8b = run_update(reg8_tight, fdt_region7, phys_base7, "case8b")
+assert rw8b == 0 and bumped8b == 0 and bc8b == reg8_tight and fdt8b == fdt_region7
+
 print("PASS: 099 mode2 bootconfig digest rewrite")
 PY

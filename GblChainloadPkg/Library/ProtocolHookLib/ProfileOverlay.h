@@ -30,9 +30,14 @@ ProfileOverlay_RewriteSpss (IN OUT VOID   *Info,
 
 /* ExitBootServices bootconfig policy: rewrite androidboot.vbmeta.digest
    inside a checksummed #BOOTCONFIG\n block within [ScanBuf, ScanBuf + ScanLen)
-   in place from the stored profile. Silent and allocation-free. */
+   in place from the stored profile, or append it and update `/chosen/linux,initrd-end`
+   in [FdtSearchBase, FdtSearchBase + FdtSearchLen) when absent. Silent and allocation-free. */
 BOOLEAN EFIAPI
-ProfileOverlay_RewriteBootconfig (IN OUT UINT8  *ScanBuf,
-                                  IN     UINTN   ScanLen);
+ProfileOverlay_RewriteBootconfig (IN OUT UINT8   *ScanBuf,
+                                  IN     UINTN    ScanLen,
+                                  IN     UINT64   ScanPhysBase,
+                                  IN OUT UINT8   *FdtSearchBase,
+                                  IN     UINTN    FdtSearchLen,
+                                  OUT    UINT8  **OutFdtProp);
 
 #endif /* PROFILE_OVERLAY_H_ */
