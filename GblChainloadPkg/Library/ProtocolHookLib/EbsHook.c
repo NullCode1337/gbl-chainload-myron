@@ -24,6 +24,7 @@
 
 #include "HookCommon.h"
 #include "ProfileOverlay.h"
+#include "ProfileRewrite.h"
 
 #define GBL_BOOTCONFIG_SCAN_WINDOW  (2u * 1024u * 1024u)
 #define GBL_BOOTCONFIG_MIN_KERNEL   (64u * 1024u)
@@ -60,10 +61,12 @@ HookedExitBootServices (
       gManifest.WantProfileSpoof &&
       gKernelEndAddr > (UINT64)gScanLen &&
       gScanLen > 0) {
-    UINT8  *ScanBase;
+    UINT8    *ScanBase;
+    BOOLEAN   Rewrote;
 
     ScanBase = (UINT8 *)(UINTN)(gKernelEndAddr - (UINT64)gScanLen);
-    if (ProfileOverlay_RewriteBootconfig (ScanBase, gScanLen)) {
+    Rewrote  = ProfileOverlay_RewriteBootconfig (ScanBase, gScanLen);
+    if (Rewrote) {
       WriteBackDataCacheRange (ScanBase, gScanLen);
     }
     gBootconfigRewritten = TRUE;

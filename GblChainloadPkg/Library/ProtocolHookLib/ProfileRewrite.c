@@ -86,7 +86,8 @@ static int is_hex_byte(uint8_t c) {
 }
 
 static int is_bootconfig_delim(uint8_t c) {
-    return c == '\n' || c == ' ' || c == '"' || c == ',' || c == ';' || c == '\0';
+    return c == '\n' || c == '\r' || c == '\t' ||
+           c == ' ' || c == '"' || c == ',' || c == ';' || c == '\0';
 }
 
 static int match_bytes(const uint8_t *a, const char *b, size_t n) {
@@ -113,7 +114,10 @@ int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
             uint32_t bc_size = rd32(buf + trailer_off);
             uint32_t bc_sum  = rd32(buf + trailer_off + 4u);
 
-            if (bc_size >= 32u && bc_size <= 65536u && (bc_size & 3u) == 0u &&
+            /* Qualcomm's AddBootConfigTrailer() aligns the trailer address
+               (BootconfigStartAddr + bc_size) to 4 bytes, not bc_size itself;
+               unaligned ramdisk sizes leave (bc_size & 3) != 0. */
+            if (bc_size >= 32u && bc_size <= 65536u &&
                 trailer_off >= (size_t)bc_size) {
                 uint8_t *bc = buf + (trailer_off - (size_t)bc_size);
                 if (bc_checksum32(bc, bc_size) == bc_sum) {

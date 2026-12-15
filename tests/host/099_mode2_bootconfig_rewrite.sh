@@ -105,5 +105,23 @@ reg5 = make_region(bc5)
 rw5, out5 = run_rewrite(reg5, "case5.bin")
 assert rw5 == 0 and out5 == reg5
 
+# 6. Unaligned BootconfigStartAddr: AddBootConfigTrailer aligns end addr to 4B,
+# leaving bc_size % 4 != 0 (observed on myron when VendorRamdiskSize + RamdiskSize is unaligned).
+prefix_pad6 = 4099
+pad6 = (-(prefix_pad6 + len(bc1))) % 4
+bc6 = bc1 + b"\x00" * pad6
+assert (len(bc6) & 3) == 1, f"expected bc_size % 4 == 1, got {len(bc6)}"
+trailer6 = struct.pack("<II", len(bc6), sum(bc6) & 0xffffffff) + b"#BOOTCONFIG\n"
+reg6 = (b"\xaa" * prefix_pad6) + bc6 + trailer6 + (b"\x00" * 512)
+rw6, out6 = run_rewrite(reg6, "case6.bin")
+assert rw6 == 1, f"expected rewrite=1 for unaligned bc_size, got {rw6}"
+m6 = out6.rfind(b"#BOOTCONFIG\n")
+sz6, chk6 = struct.unpack("<II", out6[m6 - 8:m6])
+assert sz6 == len(bc6)
+bc6_out = out6[m6 - 8 - sz6:m6 - 8]
+assert chk6 == (sum(bc6_out) & 0xffffffff)
+assert expected_vbh.encode() in bc6_out
+assert orig_digest.encode() not in bc6_out
+
 print("PASS: 099 mode2 bootconfig digest rewrite")
 PY
