@@ -53,4 +53,9 @@ GblPayload_LoadManifest (IN  EFI_HANDLE          ImageHandle,
 VOID EFIAPI
 GblPayload_ReleaseCache (VOID);
 
+/* Return TRUE if launched via `fastboot stage` + `fastboot oem boot-efi`
+   (GBL_STAGED_BUFFER_TABLE configuration table is present). */
+BOOLEAN EFIAPI
+GblPayload_HasStagedBuffer (VOID);
+
 #endif

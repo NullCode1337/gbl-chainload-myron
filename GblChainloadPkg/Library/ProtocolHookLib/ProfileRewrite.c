@@ -98,7 +98,7 @@ static int match_bytes(const uint8_t *a, const char *b, size_t n) {
 
 int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
                                    const struct gbl_mode2_profile *p) {
-    static const char key[] = "androidboot.vbmeta.digest=";
+    static const char key[] = "androidboot.vbmeta.digest";
     static const char hex[] = "0123456789abcdef";
     const size_t key_len = sizeof(key) - 1u;
 
@@ -117,14 +117,27 @@ int gbl_profile_rewrite_bootconfig(uint8_t *buf, size_t len,
                 trailer_off >= (size_t)bc_size) {
                 uint8_t *bc = buf + (trailer_off - (size_t)bc_size);
                 if (bc_checksum32(bc, bc_size) == bc_sum) {
-                    for (size_t i = 0; i + key_len + 64u <= (size_t)bc_size; i++) {
-                        if (i > 0u && bc[i - 1u] != '\n' && bc[i - 1u] != ' ' &&
+                    for (size_t i = 0; i + key_len + 1u + 64u <= (size_t)bc_size; i++) {
+                        if (i > 0u && bc[i - 1u] != '\n' && bc[i - 1u] != '\r' &&
+                            bc[i - 1u] != '\t' && bc[i - 1u] != ' ' &&
                             bc[i - 1u] != '\0') {
                             continue;
                         }
                         if (!match_bytes(bc + i, key, key_len)) continue;
 
                         size_t val_off = i + key_len;
+                        while (val_off < (size_t)bc_size &&
+                               (bc[val_off] == ' ' || bc[val_off] == '\t')) {
+                            val_off++;
+                        }
+                        if (val_off >= (size_t)bc_size || bc[val_off] != '=') {
+                            continue;
+                        }
+                        val_off++;
+                        while (val_off < (size_t)bc_size &&
+                               (bc[val_off] == ' ' || bc[val_off] == '\t')) {
+                            val_off++;
+                        }
                         if (val_off < (size_t)bc_size && bc[val_off] == '"') {
                             val_off++;
                         }

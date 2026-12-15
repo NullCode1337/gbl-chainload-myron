@@ -78,8 +78,8 @@ assert chk == (sum(bc_out) & 0xffffffff), "checksum mismatch after rewrite"
 assert expected_vbh.encode() in bc_out
 assert orig_digest.encode() not in bc_out
 
-# 2. Quoted bootconfig value variant
-bc2 = f'androidboot.vbmeta.digest="{orig_digest.upper()}"\n'.encode()
+# 2. Quoted bootconfig value variant with spaces around '='
+bc2 = f'androidboot.vbmeta.digest = "{orig_digest.upper()}"\n'.encode()
 reg2 = make_region(bc2, prefix_pad=128, suffix_pad=16)
 rw2, out2 = run_rewrite(reg2, "case2.bin")
 assert rw2 == 1
@@ -87,7 +87,7 @@ m2 = out2.rfind(b"#BOOTCONFIG\n")
 sz2, chk2 = struct.unpack("<II", out2[m2 - 8:m2])
 bc2_out = out2[m2 - 8 - sz2:m2 - 8]
 assert chk2 == (sum(bc2_out) & 0xffffffff)
-assert f'androidboot.vbmeta.digest="{expected_vbh}"'.encode() in bc2_out
+assert f'androidboot.vbmeta.digest = "{expected_vbh}"'.encode() in bc2_out
 
 # 3. Corrupted checksum must NOT be touched
 reg3 = make_region(bc1, prefix_pad=64, suffix_pad=64, corrupt_sum=True)

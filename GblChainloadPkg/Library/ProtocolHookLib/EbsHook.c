@@ -25,7 +25,8 @@
 #include "HookCommon.h"
 #include "ProfileOverlay.h"
 
-#define GBL_BOOTCONFIG_SCAN_WINDOW  (256u * 1024u)
+#define GBL_BOOTCONFIG_SCAN_WINDOW  (2u * 1024u * 1024u)
+#define GBL_BOOTCONFIG_MIN_KERNEL   (64u * 1024u)
 
 STATIC EFI_EXIT_BOOT_SERVICES  gOrigExitBootServices = NULL;
 STATIC BOOLEAN                 gEbsHooked            = FALSE;
@@ -112,14 +113,16 @@ InstallEbsHook (VOID)
                   );
   if (EFI_ERROR (Status) ||
       DataSize != sizeof (KernelSize) ||
-      KernelSize < (UINT64)GBL_BOOTCONFIG_SCAN_WINDOW ||
+      KernelSize < (UINT64)GBL_BOOTCONFIG_MIN_KERNEL ||
       KernelBase > (MAX_UINT64 - KernelSize)) {
     GBL_INFO ("ebs-hook | KernelSize unavailable (%r) - continuing\n", Status);
     return EFI_NOT_FOUND;
   }
 
   gKernelEndAddr       = KernelBase + KernelSize;
-  gScanLen             = GBL_BOOTCONFIG_SCAN_WINDOW;
+  gScanLen             = (KernelSize < (UINT64)GBL_BOOTCONFIG_SCAN_WINDOW)
+                           ? (UINTN)KernelSize
+                           : GBL_BOOTCONFIG_SCAN_WINDOW;
   gBootconfigRewritten = FALSE;
 
   OldTpl                = gBS->RaiseTPL (TPL_HIGH_LEVEL);

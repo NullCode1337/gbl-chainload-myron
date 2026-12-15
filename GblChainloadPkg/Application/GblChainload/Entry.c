@@ -21,6 +21,7 @@
 #include <Library/Recovery.h>
 #include <Library/ShutdownServices.h>
 #include <Library/KeyPad.h>
+#include <Library/GblPayloadLib.h>
 
 EFI_STATUS FastbootInitialize (VOID);
 EFI_STATUS EFIAPI BootFlowChainLoad (VOID);
@@ -239,16 +240,21 @@ GblChainloadEntry (
   CommonEarlyInit (ImageHandle);
 
 #if (GBL_AUTO == 0)
-  SCR_PRINT (L"Hold VolUp/VolDown within %ums to enter FastbootLib; "
-             L"timeout chain-loads silently.\n",
-             KEY_WINDOW_MS);
+  if (GblPayload_HasStagedBuffer ()) {
+    SCR_PRINT (L"Staged oem boot-efi payload detected: chain-loading immediately\n");
+    Key = GblKeyNone;
+  } else {
+    SCR_PRINT (L"Hold VolUp/VolDown within %ums to enter FastbootLib; "
+               L"timeout chain-loads silently.\n",
+               KEY_WINDOW_MS);
+    Key = WaitForBootInterrupt (KEY_WINDOW_MS);
+  }
 #else
   SCR_PRINT (L"Hold VolUp within %ums to chain-load patched ABL immediately; "
              L"VolDown or timeout enters FastbootLib (await `oem escape`).\n",
              KEY_WINDOW_MS);
-#endif
-
   Key = WaitForBootInterrupt (KEY_WINDOW_MS);
+#endif
 
 #if (GBL_AUTO == 0)
   /*
